@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <math.h>
 #include <stdint.h>
 #include <stdbool.h>
 #include <stdlib.h>
@@ -21,6 +22,12 @@
 #include "audio_session.h"
 
 static const char *TAG = "audio_session";
+
+/* ES7210 direct digital gain registers (0xBF = 0 dB, 0.5 dB/step when ALC is off). */
+#define ES7210_REG_ADC4_DIG_GAIN 0x1B
+#define ES7210_REG_ADC3_DIG_GAIN 0x1C
+#define ES7210_REG_ADC2_DIG_GAIN 0x1D
+#define ES7210_REG_ADC1_DIG_GAIN 0x1E
 
 static esp_codec_dev_handle_t play_dev_handle;
 static esp_codec_dev_handle_t record_dev_handle;
@@ -246,15 +253,69 @@ esp_err_t session_codec_set_voice_fs(uint32_t rate, uint32_t bits_cfg,
                   CODEC_DEFAULT_ADC_VOLUME
               );
     }
+    if (ret == ESP_CODEC_DEV_OK) {
+        if (session_codec_set_adc_digital_gain(0x0F, 0.0f) != ESP_OK) {
+            ret = ESP_CODEC_DEV_DRV_ERR;
+        }
+    }
     if (ret != ESP_CODEC_DEV_OK) {
         (void)session_codec_dev_stop();
         return ESP_FAIL;
     }
 
     ESP_LOGI(TAG,
-             "Board Manager voice ready: %lu Hz/%lu-bit, slots=0x%x, mics=0x%x",
+             "Board Manager voice ready: %lu Hz/%lu-bit, slots=0x%x, mics=0x%x, gain=%.1fdB",
              (unsigned long)rate, (unsigned long)bits_cfg,
-             (unsigned int)record_tdm_slot_mask, (unsigned int)record_mic_gain_mask);
+             (unsigned int)record_tdm_slot_mask, (unsigned int)record_mic_gain_mask,
+             (double)CODEC_DEFAULT_ADC_VOLUME);
+    return ESP_OK;
+}
+
+esp_err_t session_codec_set_in_channel_gain(uint16_t channel_mask, float db)
+{
+    ESP_RETURN_ON_FALSE(record_dev_handle, ESP_ERR_INVALID_STATE, TAG, "Capture codec is not initialized");
+    ESP_RETURN_ON_FALSE(channel_mask != 0 && (channel_mask >> 4) == 0,
+                        ESP_ERR_INVALID_ARG, TAG, "Invalid mic channel mask: 0x%x", channel_mask);
+    int ret = esp_codec_dev_set_in_channel_gain(record_dev_handle, channel_mask, db);
+    if (ret != ESP_CODEC_DEV_OK) {
+        ESP_LOGE(TAG, "Set ES7210 analog gain failed: mask=0x%x db=%.1f ret=%d",
+                 (unsigned int)channel_mask, (double)db, ret);
+        return ESP_FAIL;
+    }
+    return ESP_OK;
+}
+
+esp_err_t session_codec_set_adc_digital_gain(uint16_t channel_mask, float db)
+{
+    ESP_RETURN_ON_FALSE(record_dev_handle, ESP_ERR_INVALID_STATE, TAG, "Capture codec is not initialized");
+    ESP_RETURN_ON_FALSE(channel_mask != 0 && (channel_mask >> 4) == 0,
+                        ESP_ERR_INVALID_ARG, TAG, "Invalid mic channel mask: 0x%x", channel_mask);
+
+    long reg_val = lroundf((db + 95.5f) * 2.0f);
+    if (reg_val < 0) {
+        reg_val = 0;
+    } else if (reg_val > 0xFF) {
+        reg_val = 0xFF;
+    }
+
+    static const int k_adc_gain_regs[4] = {
+        ES7210_REG_ADC1_DIG_GAIN,
+        ES7210_REG_ADC2_DIG_GAIN,
+        ES7210_REG_ADC3_DIG_GAIN,
+        ES7210_REG_ADC4_DIG_GAIN,
+    };
+
+    for (int ch = 0; ch < 4; ++ch) {
+        if ((channel_mask & (1U << ch)) == 0) {
+            continue;
+        }
+        int ret = esp_codec_dev_write_reg(record_dev_handle, k_adc_gain_regs[ch], (int)reg_val);
+        if (ret != ESP_CODEC_DEV_OK) {
+            ESP_LOGE(TAG, "Set ES7210 digital gain failed: ch=%d reg=0x%02x val=0x%02lx ret=%d",
+                     ch + 1, k_adc_gain_regs[ch], (unsigned long)reg_val, ret);
+            return ESP_FAIL;
+        }
+    }
     return ESP_OK;
 }
 

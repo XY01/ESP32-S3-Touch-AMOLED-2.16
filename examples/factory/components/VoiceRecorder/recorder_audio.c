@@ -41,6 +41,9 @@ static const char *TAG = "recorder_audio";
 #define REC_TDM_SLOTS         CODEC_VOICE_INPUT_CHANNELS
 #define REC_MIC1_SLOT         0
 #define REC_MIC2_SLOT         2
+#define REC_MIC_ANALOG_DB     36.0f /* ES7210 GAIN_36DB (avoids es7210 get_db(33.0)->30dB quirk) */
+#define REC_MIC_DIGITAL_DB    3.0f  /* ES7210 ADC1/2 direct digital volume (0xC5 = +3.0 dB) */
+#define REC_SETTLE_READS      8     /* ~85 ms discard while ES7210 MICBIAS/HPF settles */
 #define REC_READ_FRAMES       256
 #define REC_RING_BYTES        (256 * 1024) /* Power of two: ~5.46s @ 24kHz mono 16-bit */
 #define REC_RING_MASK         (REC_RING_BYTES - 1)
@@ -480,6 +483,17 @@ static bool build_next_recording_path(const char *dir, char *out_path, size_t ou
     return false;
 }
 
+static inline int16_t clamp_i16(int32_t sample)
+{
+    if (sample > INT16_MAX) {
+        return INT16_MAX;
+    }
+    if (sample < INT16_MIN) {
+        return INT16_MIN;
+    }
+    return (int16_t)sample;
+}
+
 static void rec_capture_task(void *arg)
 {
     (void)arg;
@@ -515,6 +529,14 @@ static void rec_capture_task(void *arg)
             ES7210_PHYSICAL_FRONT_MIC_MASK
         );
     }
+    if (ret == ESP_OK) {
+        /* Mute speaker DAC output while capturing so PA noise does not bleed into mics. */
+        (void)session_codec_mute_set(true);
+        ret = session_codec_set_in_channel_gain(ES7210_PHYSICAL_FRONT_MIC_MASK, REC_MIC_ANALOG_DB);
+    }
+    if (ret == ESP_OK) {
+        ret = session_codec_set_adc_digital_gain(ES7210_PHYSICAL_FRONT_MIC_MASK, REC_MIC_DIGITAL_DB);
+    }
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Configure ES7210 capture failed: %s", esp_err_to_name(ret));
         post_notice("Microphone init failed", true);
@@ -522,9 +544,20 @@ static void rec_capture_task(void *arg)
         goto cleanup;
     }
 
+    ESP_LOGI(TAG, "Capture active: %u Hz, %u-bit, TDM slots 0+2 (MIC1+MIC2), analog=+%.1fdB, digital=+%.1fdB",
+             (unsigned)REC_SAMPLE_RATE, (unsigned)REC_BIT_WIDTH,
+             (double)REC_MIC_ANALOG_DB, (double)REC_MIC_DIGITAL_DB);
+
+    /* Discard initial ADC startup frames while MICBIAS and HPF settle. */
+    for (int i = 0; i < REC_SETTLE_READS && !atomic_load(&s_rec_stop_req); ++i) {
+        size_t discard_bytes = 0;
+        (void)session_i2s_read(raw, raw_bytes, &discard_bytes, 1000);
+    }
+
     xEventGroupSetBits(s_events, EVT_REC_CAP_READY);
 
     uint64_t captured_frames = 0;
+    int32_t session_peak = 0;
     while (!atomic_load(&s_rec_stop_req) && !atomic_load(&s_rec_write_abort)) {
         size_t bytes_read = 0;
         ret = session_i2s_read(raw, raw_bytes, &bytes_read, 1000);
@@ -541,7 +574,13 @@ static void rec_capture_task(void *arg)
         for (size_t i = 0; i < REC_READ_FRAMES; ++i) {
             const int32_t m1 = raw[i * REC_TDM_SLOTS + REC_MIC1_SLOT];
             const int32_t m2 = raw[i * REC_TDM_SLOTS + REC_MIC2_SLOT];
-            mono[i] = (int16_t)((m1 + m2) / 2);
+            /* Sum both in-phase front mics without /2 attenuation (+6 dB coherent speech gain). */
+            const int16_t s = clamp_i16(m1 + m2);
+            mono[i] = s;
+            const int32_t mag = s < 0 ? -(int32_t)s : (int32_t)s;
+            if (mag > session_peak) {
+                session_peak = mag;
+            }
         }
 
         update_peak_level(pcm_to_level(mono, REC_READ_FRAMES));
@@ -568,6 +607,9 @@ static void rec_capture_task(void *arg)
             ESP_LOGW(TAG, "Recording ring buffer overflow");
         }
     }
+
+    ESP_LOGI(TAG, "Capture finished: %llu frames, peak=%ld/32768",
+             (unsigned long long)captured_frames, (long)session_peak);
 
 cleanup:
     if (acquired) {

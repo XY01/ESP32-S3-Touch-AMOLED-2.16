@@ -20,7 +20,7 @@ extern "C" {
 #define CODEC_DEFAULT_SAMPLE_RATE           (16000)
 #define CODEC_VOICE_SAMPLE_RATE             (24000)
 #define CODEC_DEFAULT_BIT_WIDTH             (16)
-#define CODEC_DEFAULT_ADC_VOLUME            (24.0)
+#define CODEC_DEFAULT_ADC_VOLUME            (36.0)
 #define CODEC_DEFAULT_CHANNEL               (2)
 #define CODEC_VOICE_INPUT_CHANNELS          (4)
 #define CODEC_DEFAULT_VOLUME                (80)
@@ -166,6 +166,26 @@ esp_err_t session_codec_set_voice_fs(uint32_t rate, uint32_t bits_cfg,
                                        uint8_t record_channels,
                                        uint16_t record_tdm_slot_mask,
                                        uint16_t record_mic_gain_mask);
+
+/**
+ * @brief Set ES7210 analog PGA gain (dB) on selected physical microphone inputs.
+ *
+ * @param channel_mask: Bitmask of physical ES7210 inputs (bit 0 = MIC1 .. bit 3 = MIC4)
+ * @param db: Desired analog PGA gain in dB (0.0 .. 37.5 dB; note es7210 driver maps
+ *            30.0 -> +30 dB, 34.5 -> +34.5 dB, 36.0 -> +36 dB, 37.5 -> +37.5 dB)
+ */
+esp_err_t session_codec_set_in_channel_gain(uint16_t channel_mask, float db);
+
+/**
+ * @brief Set ES7210 direct ADC digital gain (dB) on selected physical microphone inputs.
+ *
+ * Writes ES7210 ADC1..ADC4 digital volume registers (0x1E..0x1B, 0xBF = 0 dB,
+ * 0.5 dB/step, range -95.5 .. +32.0 dB when ALC is disabled).
+ *
+ * @param channel_mask: Bitmask of physical ES7210 inputs (bit 0 = MIC1 .. bit 3 = MIC4)
+ * @param db: Desired digital gain in dB (-95.5 .. +32.0 dB)
+ */
+esp_err_t session_codec_set_adc_digital_gain(uint16_t channel_mask, float db);
 
 /**
  * @brief Return whether the active-high ES8311 PA GPIO is currently asserted.
