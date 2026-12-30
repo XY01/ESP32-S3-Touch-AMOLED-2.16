@@ -38,7 +38,7 @@ constexpr char NVS_KEY_AUTO_START[] = "auto_start";
 constexpr char SD_CFG_PATH[] = STORAGE_SERVICE_MOUNT_POINT "/tailscale.cfg";
 constexpr char SD_KEY_PATH[] = STORAGE_SERVICE_MOUNT_POINT "/tailscale_key.txt";
 
-constexpr uint32_t WORKER_STACK_BYTES = 4096;
+constexpr uint32_t WORKER_STACK_BYTES = 6144;
 constexpr UBaseType_t WORKER_PRIO = 4;
 
 enum NotificationBits : uint32_t {
@@ -197,16 +197,21 @@ public:
         if (!initialized_.load()) {
             return ESP_ERR_INVALID_STATE;
         }
+        // Query network/IP state before entering the spinlock: esp_netif APIs
+        // perform blocking lwIP tcpip_thread IPC and must never run with
+        // interrupts disabled.
+        const bool has_ip = enabled ? wifi_has_ipv4() : false;
         desired_enabled_.store(enabled);
         portENTER_CRITICAL(&snap_mux_);
         snapshot_.enabled = enabled;
         if (enabled && snapshot_.state == State::OFF) {
-            snapshot_.state = wifi_has_ipv4() ? State::STARTING : State::WAITING_WIFI;
-            snprintf(snapshot_.status_detail, sizeof(snapshot_.status_detail), "%s",
-                     snapshot_.state == State::WAITING_WIFI ? "Connect Wi-Fi in WLAN" : "Starting...");
+            snapshot_.state = has_ip ? State::STARTING : State::WAITING_WIFI;
+            strlcpy(snapshot_.status_detail,
+                    has_ip ? "Starting..." : "Connect Wi-Fi in WLAN",
+                    sizeof(snapshot_.status_detail));
         } else if (!enabled && snapshot_.state != State::OFF) {
             snapshot_.state = State::STOPPING;
-            snprintf(snapshot_.status_detail, sizeof(snapshot_.status_detail), "Stopping...");
+            strlcpy(snapshot_.status_detail, "Stopping...", sizeof(snapshot_.status_detail));
         }
         portEXIT_CRITICAL(&snap_mux_);
 
@@ -540,9 +545,8 @@ private:
             return ESP_ERR_INVALID_STATE;
         }
         if (worker_task_ != nullptr) {
-            TaskHandle_t handle = worker_task_;
+            xTaskNotify(worker_task_, bits, eSetBits);
             xSemaphoreGive(worker_mutex_);
-            xTaskNotify(handle, bits, eSetBits);
             return ESP_OK;
         }
 
@@ -552,15 +556,14 @@ private:
             ESP_LOGE(TAG, "Failed to create Tailscale control task");
             portENTER_CRITICAL(&snap_mux_);
             snapshot_.state = State::ERROR;
-            snprintf(snapshot_.status_detail, sizeof(snapshot_.status_detail), "Out of memory");
+            strlcpy(snapshot_.status_detail, "Out of memory", sizeof(snapshot_.status_detail));
             portEXIT_CRITICAL(&snap_mux_);
             return ESP_ERR_NO_MEM;
         }
 
         worker_task_ = created;
-        xSemaphoreGive(worker_mutex_);
-
         xTaskNotify(created, bits, eSetBits);
+        xSemaphoreGive(worker_mutex_);
         return ESP_OK;
     }
 
