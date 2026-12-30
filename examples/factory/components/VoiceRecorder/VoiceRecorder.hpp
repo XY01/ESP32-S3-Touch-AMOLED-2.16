@@ -42,10 +42,13 @@ private:
     lv_obj_t *_tab_record_label = nullptr;
     lv_obj_t *_tab_library = nullptr;
     lv_obj_t *_tab_library_label = nullptr;
+    lv_obj_t *_tab_options = nullptr;
+    lv_obj_t *_tab_options_label = nullptr;
     lv_obj_t *_storage_badge = nullptr;
     lv_obj_t *_tileview = nullptr;
     lv_obj_t *_tile_record = nullptr;
     lv_obj_t *_tile_library = nullptr;
+    lv_obj_t *_tile_options = nullptr;
 
     /* Record tile widgets */
     lv_obj_t *_status_label = nullptr;
@@ -53,6 +56,7 @@ private:
     lv_obj_t *_wave_bars[WAVE_BAR_COUNT] = {};
     lv_obj_t *_record_btn = nullptr;
     lv_obj_t *_record_btn_inner = nullptr;
+    lv_obj_t *_rec_gain_label = nullptr;
 
     /* Library & playback tile widgets */
     lv_obj_t *_list_container = nullptr;
@@ -64,6 +68,12 @@ private:
     lv_obj_t *_play_pause_label = nullptr;
     lv_obj_t *_stop_btn = nullptr;
     lv_obj_t *_vol_label = nullptr;
+
+    /* Audio options tile widgets */
+    lv_obj_t *_opt_mic_analog_val = nullptr;
+    lv_obj_t *_opt_mic_digital_val = nullptr;
+    lv_obj_t *_opt_play_vol_val = nullptr;
+    lv_obj_t *_opt_play_boost_val = nullptr;
 
     /* Delete confirmation modal */
     lv_obj_t *_confirm_overlay = nullptr;
@@ -100,6 +110,7 @@ private:
     void updateRecordVisuals(recorder_state_t state, uint32_t elapsed_ms, uint8_t level);
     void updatePlayerVisuals(recorder_state_t state, uint32_t elapsed_ms, uint32_t duration_ms);
     void updateVolumeLabel(void);
+    void updateOptionsLabels(void);
     void showDeleteConfirm(const char *path, const char *display_name);
     void hideDeleteConfirm(void);
     void selectEntry(size_t index, bool start_playback);
@@ -114,6 +125,11 @@ private:
     static void stop_btn_cb(lv_event_t *e);
     static void seek_slider_cb(lv_event_t *e);
     static void volume_step_cb(lv_event_t *e);
+    static void mic_analog_step_cb(lv_event_t *e);
+    static void mic_digital_step_cb(lv_event_t *e);
+    static void play_boost_step_cb(lv_event_t *e);
+    static void reset_options_cb(lv_event_t *e);
+    static void open_options_cb(lv_event_t *e);
     static void confirm_cancel_cb(lv_event_t *e);
     static void confirm_delete_cb(lv_event_t *e);
 };

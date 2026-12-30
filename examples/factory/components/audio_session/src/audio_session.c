@@ -29,13 +29,39 @@ static const char *TAG = "audio_session";
 #define ES7210_REG_ADC2_DIG_GAIN 0x1D
 #define ES7210_REG_ADC1_DIG_GAIN 0x1E
 
+/* ES8311 DAC digital volume register (0xBF = 0.0 dB, 0.5 dB/step, max safe cap 0xCF = +8.0 dB). */
+#define ES8311_REG_DAC_VOL       0x32
+#define ES8311_DAC_VOL_REG_MAX   0xCF
+
 static esp_codec_dev_handle_t play_dev_handle;
 static esp_codec_dev_handle_t record_dev_handle;
 
 static bool _is_audio_init = false;
 static int _volume_intensity = CODEC_DEFAULT_VOLUME;
+static float _dac_gain_offset_db = 0.0f;
 static portMUX_TYPE _audio_session_mux = portMUX_INITIALIZER_UNLOCKED;
 static audio_owner_t _audio_session_owner = AUDIO_OWNER_NONE;
+
+static int apply_dac_volume(int volume)
+{
+    int ret = esp_codec_dev_set_out_vol(play_dev_handle, volume);
+    if (ret != ESP_CODEC_DEV_OK) {
+        return ret;
+    }
+    if (volume > 0 && fabsf(_dac_gain_offset_db) > 0.01f) {
+        int reg_val = 0;
+        if (esp_codec_dev_read_reg(play_dev_handle, ES8311_REG_DAC_VOL, &reg_val) == ESP_CODEC_DEV_OK) {
+            long adjusted = (long)reg_val + lroundf(_dac_gain_offset_db * 2.0f);
+            if (adjusted < 0) {
+                adjusted = 0;
+            } else if (adjusted > ES8311_DAC_VOL_REG_MAX) {
+                adjusted = ES8311_DAC_VOL_REG_MAX;
+            }
+            ret = esp_codec_dev_write_reg(play_dev_handle, ES8311_REG_DAC_VOL, (int)adjusted);
+        }
+    }
+    return ret;
+}
 
 
 /**************************************************************************************************
@@ -195,7 +221,7 @@ esp_err_t session_codec_set_fs(uint32_t rate, uint32_t bits_cfg, i2s_slot_mode_t
         ret = esp_codec_dev_set_out_mute(play_dev_handle, false);
     }
     if (ret == ESP_CODEC_DEV_OK) {
-        ret = esp_codec_dev_set_out_vol(play_dev_handle, _volume_intensity);
+        ret = apply_dac_volume(_volume_intensity);
     }
     if (ret != ESP_CODEC_DEV_OK) {
         (void)session_codec_dev_stop();
@@ -239,7 +265,7 @@ esp_err_t session_codec_set_voice_fs(uint32_t rate, uint32_t bits_cfg,
         ret = esp_codec_dev_set_out_mute(play_dev_handle, false);
     }
     if (ret == ESP_CODEC_DEV_OK) {
-        ret = esp_codec_dev_set_out_vol(play_dev_handle, _volume_intensity);
+        ret = apply_dac_volume(_volume_intensity);
     }
     if (ret != ESP_CODEC_DEV_OK) {
         (void)session_codec_dev_stop();
@@ -330,15 +356,36 @@ bool session_codec_pa_is_enabled(void)
 esp_err_t session_codec_volume_set(int volume, int *volume_set)
 {
     ESP_RETURN_ON_FALSE(play_dev_handle, ESP_ERR_INVALID_STATE, TAG, "Player is not initialized");
-    ESP_RETURN_ON_ERROR(esp_codec_dev_set_out_vol(play_dev_handle, volume), TAG, "Set Codec volume failed");
+    if (volume < 0) {
+        volume = 0;
+    } else if (volume > 100) {
+        volume = 100;
+    }
+    ESP_RETURN_ON_FALSE(apply_dac_volume(volume) == ESP_CODEC_DEV_OK, ESP_FAIL, TAG, "Set Codec volume failed");
     _volume_intensity = volume;
 
     if (volume_set) {
         *volume_set = volume;
     }
 
-    ESP_LOGI(TAG, "Setting volume: %d", volume);
+    ESP_LOGI(TAG, "Setting volume: %d (offset=%.1fdB)", volume, (double)_dac_gain_offset_db);
 
+    return ESP_OK;
+}
+
+esp_err_t session_codec_set_dac_gain_offset_db(float offset_db)
+{
+    if (offset_db < -12.0f) {
+        offset_db = -12.0f;
+    } else if (offset_db > 12.0f) {
+        offset_db = 12.0f;
+    }
+    _dac_gain_offset_db = offset_db;
+    if (play_dev_handle) {
+        if (apply_dac_volume(_volume_intensity) != ESP_CODEC_DEV_OK) {
+            return ESP_FAIL;
+        }
+    }
     return ESP_OK;
 }
 

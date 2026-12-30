@@ -193,6 +193,7 @@ bool VoiceRecorder::resume(void)
     }
     (void)recorder_audio_request_scan();
     updateVolumeLabel();
+    updateOptionsLabels();
     return true;
 }
 
@@ -234,15 +235,19 @@ void VoiceRecorder::destroyUi(void)
     _tab_record_label = nullptr;
     _tab_library = nullptr;
     _tab_library_label = nullptr;
+    _tab_options = nullptr;
+    _tab_options_label = nullptr;
     _storage_badge = nullptr;
     _tileview = nullptr;
     _tile_record = nullptr;
     _tile_library = nullptr;
+    _tile_options = nullptr;
     _status_label = nullptr;
     _timer_label = nullptr;
     std::memset(_wave_bars, 0, sizeof(_wave_bars));
     _record_btn = nullptr;
     _record_btn_inner = nullptr;
+    _rec_gain_label = nullptr;
     _list_container = nullptr;
     _empty_label = nullptr;
     _player_title = nullptr;
@@ -252,6 +257,10 @@ void VoiceRecorder::destroyUi(void)
     _play_pause_label = nullptr;
     _stop_btn = nullptr;
     _vol_label = nullptr;
+    _opt_mic_analog_val = nullptr;
+    _opt_mic_digital_val = nullptr;
+    _opt_play_vol_val = nullptr;
+    _opt_play_boost_val = nullptr;
     _confirm_overlay = nullptr;
     _confirm_name = nullptr;
     std::memset(_row_cards, 0, sizeof(_row_cards));
@@ -287,8 +296,8 @@ void VoiceRecorder::createUi(void)
     lv_obj_remove_flag(header, LV_OBJ_FLAG_SCROLLABLE);
 
     _tab_record = lv_button_create(header);
-    lv_obj_set_size(_tab_record, 134, 40);
-    lv_obj_align(_tab_record, LV_ALIGN_LEFT_MID, 14, 0);
+    lv_obj_set_size(_tab_record, 112, 40);
+    lv_obj_align(_tab_record, LV_ALIGN_LEFT_MID, 12, 0);
     lv_obj_set_style_radius(_tab_record, 20, LV_PART_MAIN);
     lv_obj_set_style_shadow_width(_tab_record, 0, LV_PART_MAIN);
     lv_obj_set_style_border_width(_tab_record, 0, LV_PART_MAIN);
@@ -296,12 +305,12 @@ void VoiceRecorder::createUi(void)
 
     _tab_record_label = lv_label_create(_tab_record);
     lv_label_set_text(_tab_record_label, "Record");
-    lv_obj_set_style_text_font(_tab_record_label, &lv_font_montserrat_20, LV_PART_MAIN);
+    lv_obj_set_style_text_font(_tab_record_label, &lv_font_montserrat_18, LV_PART_MAIN);
     lv_obj_center(_tab_record_label);
 
     _tab_library = lv_button_create(header);
-    lv_obj_set_size(_tab_library, 202, 40);
-    lv_obj_align(_tab_library, LV_ALIGN_LEFT_MID, 156, 0);
+    lv_obj_set_size(_tab_library, 178, 40);
+    lv_obj_align(_tab_library, LV_ALIGN_LEFT_MID, 130, 0);
     lv_obj_set_style_radius(_tab_library, 20, LV_PART_MAIN);
     lv_obj_set_style_shadow_width(_tab_library, 0, LV_PART_MAIN);
     lv_obj_set_style_border_width(_tab_library, 0, LV_PART_MAIN);
@@ -309,19 +318,32 @@ void VoiceRecorder::createUi(void)
 
     _tab_library_label = lv_label_create(_tab_library);
     lv_label_set_text(_tab_library_label, "Recordings");
-    lv_obj_set_style_text_font(_tab_library_label, &lv_font_montserrat_20, LV_PART_MAIN);
+    lv_obj_set_style_text_font(_tab_library_label, &lv_font_montserrat_18, LV_PART_MAIN);
     lv_obj_center(_tab_library_label);
+
+    _tab_options = lv_button_create(header);
+    lv_obj_set_size(_tab_options, 102, 40);
+    lv_obj_align(_tab_options, LV_ALIGN_LEFT_MID, 314, 0);
+    lv_obj_set_style_radius(_tab_options, 20, LV_PART_MAIN);
+    lv_obj_set_style_shadow_width(_tab_options, 0, LV_PART_MAIN);
+    lv_obj_set_style_border_width(_tab_options, 0, LV_PART_MAIN);
+    lv_obj_add_event_cb(_tab_options, tab_click_cb, LV_EVENT_CLICKED, this);
+
+    _tab_options_label = lv_label_create(_tab_options);
+    lv_label_set_text(_tab_options_label, "Options");
+    lv_obj_set_style_text_font(_tab_options_label, &lv_font_montserrat_18, LV_PART_MAIN);
+    lv_obj_center(_tab_options_label);
 
     _storage_badge = lv_label_create(header);
     lv_label_set_text(_storage_badge, "...");
-    lv_obj_set_style_text_font(_storage_badge, &lv_font_montserrat_16, LV_PART_MAIN);
+    lv_obj_set_style_text_font(_storage_badge, &lv_font_montserrat_14, LV_PART_MAIN);
     lv_obj_set_style_text_color(_storage_badge, lv_color_hex(COL_TEXT_MUTED), LV_PART_MAIN);
     lv_obj_set_style_bg_color(_storage_badge, lv_color_hex(COL_CARD), LV_PART_MAIN);
     lv_obj_set_style_bg_opa(_storage_badge, LV_OPA_COVER, LV_PART_MAIN);
     lv_obj_set_style_radius(_storage_badge, 12, LV_PART_MAIN);
-    lv_obj_set_style_pad_hor(_storage_badge, 12, LV_PART_MAIN);
+    lv_obj_set_style_pad_hor(_storage_badge, 9, LV_PART_MAIN);
     lv_obj_set_style_pad_ver(_storage_badge, 5, LV_PART_MAIN);
-    lv_obj_align(_storage_badge, LV_ALIGN_RIGHT_MID, -14, 0);
+    lv_obj_align(_storage_badge, LV_ALIGN_RIGHT_MID, -10, 0);
 
     /* ---------- Swipable Tileview ---------- */
     _tileview = lv_tileview_create(_root);
@@ -333,9 +355,12 @@ void VoiceRecorder::createUi(void)
     lv_obj_add_event_cb(_tileview, tileview_event_cb, LV_EVENT_VALUE_CHANGED, this);
 
     _tile_record = lv_tileview_add_tile(_tileview, 0, 0, LV_DIR_RIGHT);
-    _tile_library = lv_tileview_add_tile(_tileview, 1, 0, LV_DIR_LEFT);
+    _tile_library = lv_tileview_add_tile(_tileview, 1, 0,
+                                         static_cast<lv_dir_t>(LV_DIR_LEFT | LV_DIR_RIGHT));
+    _tile_options = lv_tileview_add_tile(_tileview, 2, 0, LV_DIR_LEFT);
     lv_obj_remove_flag(_tile_record, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_remove_flag(_tile_library, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_remove_flag(_tile_options, LV_OBJ_FLAG_SCROLLABLE);
 
     /* ---------- Tile 0: Record Page ---------- */
     _status_label = lv_label_create(_tile_record);
@@ -345,19 +370,19 @@ void VoiceRecorder::createUi(void)
     lv_obj_set_style_text_align(_status_label, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
     lv_obj_set_style_text_font(_status_label, &lv_font_montserrat_20, LV_PART_MAIN);
     lv_obj_set_style_text_color(_status_label, lv_color_hex(COL_TEXT_MUTED), LV_PART_MAIN);
-    lv_obj_align(_status_label, LV_ALIGN_TOP_MID, 0, 18);
+    lv_obj_align(_status_label, LV_ALIGN_TOP_MID, 0, 12);
 
     _timer_label = lv_label_create(_tile_record);
     lv_label_set_text(_timer_label, "00:00.0");
     lv_obj_set_style_text_font(_timer_label, &lv_font_montserrat_44, LV_PART_MAIN);
     lv_obj_set_style_text_color(_timer_label, lv_color_hex(COL_TEXT_PRIMARY), LV_PART_MAIN);
-    lv_obj_align(_timer_label, LV_ALIGN_TOP_MID, 0, 52);
+    lv_obj_align(_timer_label, LV_ALIGN_TOP_MID, 0, 42);
 
     /* Waveform container */
     lv_obj_t *wave_box = lv_obj_create(_tile_record);
     lv_obj_remove_style_all(wave_box);
-    lv_obj_set_size(wave_box, 428, 108);
-    lv_obj_align(wave_box, LV_ALIGN_TOP_MID, 0, 118);
+    lv_obj_set_size(wave_box, 428, 102);
+    lv_obj_align(wave_box, LV_ALIGN_TOP_MID, 0, 102);
     lv_obj_set_style_bg_color(wave_box, lv_color_hex(0x101622), LV_PART_MAIN);
     lv_obj_set_style_bg_opa(wave_box, LV_OPA_COVER, LV_PART_MAIN);
     lv_obj_set_style_radius(wave_box, 18, LV_PART_MAIN);
@@ -382,7 +407,7 @@ void VoiceRecorder::createUi(void)
     /* Main circular Record / Stop button */
     _record_btn = lv_button_create(_tile_record);
     lv_obj_set_size(_record_btn, 108, 108);
-    lv_obj_align(_record_btn, LV_ALIGN_TOP_MID, 0, 246);
+    lv_obj_align(_record_btn, LV_ALIGN_TOP_MID, 0, 220);
     lv_obj_set_style_radius(_record_btn, LV_RADIUS_CIRCLE, LV_PART_MAIN);
     lv_obj_set_style_bg_color(_record_btn, lv_color_hex(COL_REC_RING_BG), LV_PART_MAIN);
     lv_obj_set_style_bg_color(_record_btn, lv_color_hex(0x471B24), LV_STATE_PRESSED);
@@ -400,11 +425,31 @@ void VoiceRecorder::createUi(void)
     lv_obj_set_style_bg_opa(_record_btn_inner, LV_OPA_COVER, LV_PART_MAIN);
     lv_obj_remove_flag(_record_btn_inner, static_cast<lv_obj_flag_t>(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE));
 
+    /* Tappable Mic Gain pill linking to Options */
+    lv_obj_t *gain_pill = lv_button_create(_tile_record);
+    lv_obj_set_size(gain_pill, LV_SIZE_CONTENT, 32);
+    lv_obj_align(gain_pill, LV_ALIGN_TOP_MID, 0, 340);
+    lv_obj_set_style_radius(gain_pill, 16, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(gain_pill, lv_color_hex(COL_CARD), LV_PART_MAIN);
+    lv_obj_set_style_bg_color(gain_pill, lv_color_hex(COL_CARD_PRESSED), LV_STATE_PRESSED);
+    lv_obj_set_style_border_width(gain_pill, 1, LV_PART_MAIN);
+    lv_obj_set_style_border_color(gain_pill, lv_color_hex(COL_BORDER), LV_PART_MAIN);
+    lv_obj_set_style_shadow_width(gain_pill, 0, LV_PART_MAIN);
+    lv_obj_set_style_pad_hor(gain_pill, 14, LV_PART_MAIN);
+    lv_obj_set_style_pad_ver(gain_pill, 4, LV_PART_MAIN);
+    lv_obj_add_event_cb(gain_pill, open_options_cb, LV_EVENT_CLICKED, this);
+
+    _rec_gain_label = lv_label_create(gain_pill);
+    lv_label_set_text(_rec_gain_label, "Mic 36.0 dB  |  +6 dB  " LV_SYMBOL_SETTINGS);
+    lv_obj_set_style_text_font(_rec_gain_label, &lv_font_montserrat_14, LV_PART_MAIN);
+    lv_obj_set_style_text_color(_rec_gain_label, lv_color_hex(COL_TEXT_MUTED), LV_PART_MAIN);
+    lv_obj_center(_rec_gain_label);
+
     lv_obj_t *swipe_hint = lv_label_create(_tile_record);
-    lv_label_set_text(swipe_hint, "Swipe left for recordings  " LV_SYMBOL_RIGHT);
-    lv_obj_set_style_text_font(swipe_hint, &lv_font_montserrat_16, LV_PART_MAIN);
+    lv_label_set_text(swipe_hint, "Swipe left for recordings & options  " LV_SYMBOL_RIGHT);
+    lv_obj_set_style_text_font(swipe_hint, &lv_font_montserrat_14, LV_PART_MAIN);
     lv_obj_set_style_text_color(swipe_hint, lv_color_hex(0x5E6C84), LV_PART_MAIN);
-    lv_obj_align(swipe_hint, LV_ALIGN_BOTTOM_MID, 0, -8);
+    lv_obj_align(swipe_hint, LV_ALIGN_BOTTOM_MID, 0, -4);
 
     /* ---------- Tile 1: Recordings & Speaker Playback Page ---------- */
     _list_container = lv_obj_create(_tile_library);
@@ -532,6 +577,117 @@ void VoiceRecorder::createUi(void)
     lv_obj_set_style_text_font(vol_up_lbl, &lv_font_montserrat_16, LV_PART_MAIN);
     lv_obj_center(vol_up_lbl);
 
+    /* ---------- Tile 2: Audio Options Page ---------- */
+    auto add_option_row = [this](int y, const char *title, const char *subtitle,
+                                 uint32_t value_color, lv_event_cb_t cb,
+                                 intptr_t dec_arg, intptr_t inc_arg) -> lv_obj_t * {
+        lv_obj_t *card = lv_obj_create(_tile_options);
+        lv_obj_remove_style_all(card);
+        lv_obj_set_size(card, FACTORY_LCD_H_RES - 24, 76);
+        lv_obj_set_pos(card, 12, y);
+        lv_obj_set_style_bg_color(card, lv_color_hex(COL_CARD), LV_PART_MAIN);
+        lv_obj_set_style_bg_opa(card, LV_OPA_COVER, LV_PART_MAIN);
+        lv_obj_set_style_radius(card, 14, LV_PART_MAIN);
+        lv_obj_set_style_border_width(card, 1, LV_PART_MAIN);
+        lv_obj_set_style_border_color(card, lv_color_hex(COL_BORDER), LV_PART_MAIN);
+        lv_obj_set_style_pad_hor(card, 14, LV_PART_MAIN);
+        lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+
+        lv_obj_t *t_lbl = lv_label_create(card);
+        lv_label_set_text(t_lbl, title);
+        lv_obj_set_style_text_font(t_lbl, &lv_font_montserrat_18, LV_PART_MAIN);
+        lv_obj_set_style_text_color(t_lbl, lv_color_hex(COL_TEXT_PRIMARY), LV_PART_MAIN);
+        lv_obj_align(t_lbl, LV_ALIGN_TOP_LEFT, 0, 14);
+
+        lv_obj_t *s_lbl = lv_label_create(card);
+        lv_label_set_text(s_lbl, subtitle);
+        lv_obj_set_style_text_font(s_lbl, &lv_font_montserrat_14, LV_PART_MAIN);
+        lv_obj_set_style_text_color(s_lbl, lv_color_hex(COL_TEXT_MUTED), LV_PART_MAIN);
+        lv_obj_align(s_lbl, LV_ALIGN_BOTTOM_LEFT, 0, -14);
+
+        lv_obj_t *dec_btn = lv_button_create(card);
+        lv_obj_set_size(dec_btn, 46, 46);
+        lv_obj_set_ext_click_area(dec_btn, 6);
+        lv_obj_align(dec_btn, LV_ALIGN_RIGHT_MID, -138, 0);
+        lv_obj_set_style_radius(dec_btn, 14, LV_PART_MAIN);
+        lv_obj_set_style_bg_color(dec_btn, lv_color_hex(0x232D3F), LV_PART_MAIN);
+        lv_obj_set_style_bg_color(dec_btn, lv_color_hex(0x324059), LV_STATE_PRESSED);
+        lv_obj_set_style_shadow_width(dec_btn, 0, LV_PART_MAIN);
+        lv_obj_add_flag(dec_btn, LV_OBJ_FLAG_SCROLL_CHAIN);
+        lv_obj_set_user_data(dec_btn, reinterpret_cast<void *>(dec_arg));
+        lv_obj_add_event_cb(dec_btn, cb, LV_EVENT_CLICKED, this);
+        lv_obj_t *dec_lbl = lv_label_create(dec_btn);
+        lv_label_set_text(dec_lbl, LV_SYMBOL_MINUS);
+        lv_obj_set_style_text_font(dec_lbl, &lv_font_montserrat_16, LV_PART_MAIN);
+        lv_obj_center(dec_lbl);
+
+        lv_obj_t *val_lbl = lv_label_create(card);
+        lv_obj_set_width(val_lbl, 86);
+        lv_obj_set_style_text_align(val_lbl, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
+        lv_obj_set_style_text_font(val_lbl, &lv_font_montserrat_18, LV_PART_MAIN);
+        lv_obj_set_style_text_color(val_lbl, lv_color_hex(value_color), LV_PART_MAIN);
+        lv_obj_align(val_lbl, LV_ALIGN_RIGHT_MID, -49, 0);
+
+        lv_obj_t *inc_btn = lv_button_create(card);
+        lv_obj_set_size(inc_btn, 46, 46);
+        lv_obj_set_ext_click_area(inc_btn, 6);
+        lv_obj_align(inc_btn, LV_ALIGN_RIGHT_MID, 0, 0);
+        lv_obj_set_style_radius(inc_btn, 14, LV_PART_MAIN);
+        lv_obj_set_style_bg_color(inc_btn, lv_color_hex(0x232D3F), LV_PART_MAIN);
+        lv_obj_set_style_bg_color(inc_btn, lv_color_hex(0x324059), LV_STATE_PRESSED);
+        lv_obj_set_style_shadow_width(inc_btn, 0, LV_PART_MAIN);
+        lv_obj_add_flag(inc_btn, LV_OBJ_FLAG_SCROLL_CHAIN);
+        lv_obj_set_user_data(inc_btn, reinterpret_cast<void *>(inc_arg));
+        lv_obj_add_event_cb(inc_btn, cb, LV_EVENT_CLICKED, this);
+        lv_obj_t *inc_lbl = lv_label_create(inc_btn);
+        lv_label_set_text(inc_lbl, LV_SYMBOL_PLUS);
+        lv_obj_set_style_text_font(inc_lbl, &lv_font_montserrat_16, LV_PART_MAIN);
+        lv_obj_center(inc_lbl);
+
+        return val_lbl;
+    };
+
+    _opt_mic_analog_val = add_option_row(
+        8, "Mic Analog Gain", "ES7210 PGA  (0 - 37.5 dB)",
+        0xFF7B85, mic_analog_step_cb, -1, 1);
+    _opt_mic_digital_val = add_option_row(
+        92, "Mic Digital Boost", "ES7210 ADC  (0 - +24 dB)",
+        COL_AMBER, mic_digital_step_cb, -3, 3);
+    _opt_play_vol_val = add_option_row(
+        176, "Speaker Volume", "ES8311 DAC  (0 - 100%)",
+        COL_ACCENT, volume_step_cb, -5, 5);
+    _opt_play_boost_val = add_option_row(
+        260, "Playback Boost", "Soft limiter  (0 - +24 dB)",
+        COL_ACCENT, play_boost_step_cb, -3, 3);
+
+    lv_obj_t *opt_footer = lv_obj_create(_tile_options);
+    lv_obj_remove_style_all(opt_footer);
+    lv_obj_set_size(opt_footer, FACTORY_LCD_H_RES - 24, 44);
+    lv_obj_set_pos(opt_footer, 12, 346);
+    lv_obj_remove_flag(opt_footer, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *saved_hint = lv_label_create(opt_footer);
+    lv_label_set_text(saved_hint, "Saved automatically");
+    lv_obj_set_style_text_font(saved_hint, &lv_font_montserrat_14, LV_PART_MAIN);
+    lv_obj_set_style_text_color(saved_hint, lv_color_hex(COL_TEXT_MUTED), LV_PART_MAIN);
+    lv_obj_align(saved_hint, LV_ALIGN_LEFT_MID, 4, 0);
+
+    lv_obj_t *reset_btn = lv_button_create(opt_footer);
+    lv_obj_set_size(reset_btn, 152, 38);
+    lv_obj_align(reset_btn, LV_ALIGN_RIGHT_MID, 0, 0);
+    lv_obj_set_style_radius(reset_btn, 19, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(reset_btn, lv_color_hex(0x1D283A), LV_PART_MAIN);
+    lv_obj_set_style_bg_color(reset_btn, lv_color_hex(0x2B3B55), LV_STATE_PRESSED);
+    lv_obj_set_style_border_width(reset_btn, 1, LV_PART_MAIN);
+    lv_obj_set_style_border_color(reset_btn, lv_color_hex(COL_BORDER), LV_PART_MAIN);
+    lv_obj_set_style_shadow_width(reset_btn, 0, LV_PART_MAIN);
+    lv_obj_add_event_cb(reset_btn, reset_options_cb, LV_EVENT_CLICKED, this);
+    lv_obj_t *reset_lbl = lv_label_create(reset_btn);
+    lv_label_set_text(reset_lbl, LV_SYMBOL_REFRESH "  Defaults");
+    lv_obj_set_style_text_font(reset_lbl, &lv_font_montserrat_16, LV_PART_MAIN);
+    lv_obj_set_style_text_color(reset_lbl, lv_color_hex(COL_TEXT_PRIMARY), LV_PART_MAIN);
+    lv_obj_center(reset_lbl);
+
     /* ---------- Delete Confirmation Overlay ---------- */
     _confirm_overlay = lv_obj_create(_root);
     lv_obj_remove_style_all(_confirm_overlay);
@@ -595,6 +751,7 @@ void VoiceRecorder::createUi(void)
     updateTabs(0);
     updateStorageBadge();
     updateVolumeLabel();
+    updateOptionsLabels();
 }
 
 void VoiceRecorder::updateTabs(int active_col)
@@ -614,6 +771,14 @@ void VoiceRecorder::updateTabs(int active_col)
                                   lv_color_hex(lib_active ? 0x1D334D : COL_CARD), LV_PART_MAIN);
         lv_obj_set_style_text_color(_tab_library_label,
                                     lv_color_hex(lib_active ? COL_ACCENT : COL_TEXT_MUTED),
+                                    LV_PART_MAIN);
+    }
+    if (_tab_options && _tab_options_label) {
+        const bool opt_active = (active_col == 2);
+        lv_obj_set_style_bg_color(_tab_options,
+                                  lv_color_hex(opt_active ? 0x2A2315 : COL_CARD), LV_PART_MAIN);
+        lv_obj_set_style_text_color(_tab_options_label,
+                                    lv_color_hex(opt_active ? COL_AMBER : COL_TEXT_MUTED),
                                     LV_PART_MAIN);
     }
 }
@@ -637,12 +802,57 @@ void VoiceRecorder::updateStorageBadge(void)
 
 void VoiceRecorder::updateVolumeLabel(void)
 {
-    if (!_vol_label) {
-        return;
+    const int vol = session_codec_volume_get();
+    if (_vol_label) {
+        char buf[20];
+        std::snprintf(buf, sizeof(buf), LV_SYMBOL_VOLUME_MAX " %d%%", vol);
+        set_label_if_changed(_vol_label, buf);
     }
-    char buf[20];
-    std::snprintf(buf, sizeof(buf), LV_SYMBOL_VOLUME_MAX " %d%%", session_codec_volume_get());
-    set_label_if_changed(_vol_label, buf);
+    if (_opt_play_vol_val) {
+        char buf[16];
+        std::snprintf(buf, sizeof(buf), "%d%%", vol);
+        set_label_if_changed(_opt_play_vol_val, buf);
+    }
+}
+
+void VoiceRecorder::updateOptionsLabels(void)
+{
+    recorder_audio_settings_t cfg = {};
+    recorder_audio_get_settings(&cfg);
+
+    char buf[48];
+    if (_opt_mic_analog_val) {
+        std::snprintf(buf, sizeof(buf), "%.1f dB", static_cast<double>(cfg.mic_analog_db));
+        set_label_if_changed(_opt_mic_analog_val, buf);
+    }
+    if (_opt_mic_digital_val) {
+        if (cfg.mic_digital_db > 0.05f) {
+            std::snprintf(buf, sizeof(buf), "+%.0f dB", static_cast<double>(cfg.mic_digital_db));
+        } else {
+            std::snprintf(buf, sizeof(buf), "0 dB");
+        }
+        set_label_if_changed(_opt_mic_digital_val, buf);
+    }
+    if (_opt_play_boost_val) {
+        if (cfg.playback_boost_db > 0.05f) {
+            std::snprintf(buf, sizeof(buf), "+%.0f dB", static_cast<double>(cfg.playback_boost_db));
+        } else {
+            std::snprintf(buf, sizeof(buf), "0 dB");
+        }
+        set_label_if_changed(_opt_play_boost_val, buf);
+    }
+    if (_rec_gain_label) {
+        if (cfg.mic_digital_db > 0.05f) {
+            std::snprintf(buf, sizeof(buf), "Mic %.1f dB  |  +%.0f dB  " LV_SYMBOL_SETTINGS,
+                          static_cast<double>(cfg.mic_analog_db),
+                          static_cast<double>(cfg.mic_digital_db));
+        } else {
+            std::snprintf(buf, sizeof(buf), "Mic %.1f dB  |  0 dB  " LV_SYMBOL_SETTINGS,
+                          static_cast<double>(cfg.mic_analog_db));
+        }
+        set_label_if_changed(_rec_gain_label, buf);
+    }
+    updateVolumeLabel();
 }
 
 void VoiceRecorder::rebuildList(void)
@@ -1004,12 +1214,19 @@ void VoiceRecorder::tileview_event_cb(lv_event_t *e)
         return;
     }
     lv_obj_t *active = lv_tileview_get_tile_active(app->_tileview);
-    const int col = (active == app->_tile_library) ? 1 : 0;
+    int col = 0;
+    if (active == app->_tile_library) {
+        col = 1;
+    } else if (active == app->_tile_options) {
+        col = 2;
+    }
     if (col != app->_active_tile) {
         app->updateTabs(col);
         if (col == 1) {
             (void)recorder_audio_request_scan();
             app->updateVolumeLabel();
+        } else if (col == 2) {
+            app->updateOptionsLabels();
         }
     }
 }
@@ -1021,12 +1238,19 @@ void VoiceRecorder::tab_click_cb(lv_event_t *e)
     if (!app || !app->_tileview) {
         return;
     }
-    const int col = (target == app->_tab_library) ? 1 : 0;
+    int col = 0;
+    if (target == app->_tab_library) {
+        col = 1;
+    } else if (target == app->_tab_options) {
+        col = 2;
+    }
     lv_tileview_set_tile_by_index(app->_tileview, col, 0, LV_ANIM_ON);
     app->updateTabs(col);
     if (col == 1) {
         (void)recorder_audio_request_scan();
         app->updateVolumeLabel();
+    } else if (col == 2) {
+        app->updateOptionsLabels();
     }
 }
 
@@ -1171,10 +1395,70 @@ void VoiceRecorder::volume_step_cb(lv_event_t *e)
         return;
     }
     const int delta = static_cast<int>(reinterpret_cast<intptr_t>(lv_obj_get_user_data(btn)));
-    int vol = session_codec_volume_get() + delta;
-    vol = std::clamp(vol, 0, 95);
-    (void)session_codec_volume_set(vol, nullptr);
+    const int vol = std::clamp(session_codec_volume_get() + delta, 0, 100);
+    (void)recorder_audio_set_playback_volume(vol);
     app->updateVolumeLabel();
+}
+
+void VoiceRecorder::mic_analog_step_cb(lv_event_t *e)
+{
+    auto *app = static_cast<VoiceRecorder *>(lv_event_get_user_data(e));
+    lv_obj_t *btn = static_cast<lv_obj_t *>(lv_event_get_target(e));
+    if (!app || !btn) {
+        return;
+    }
+    const int delta = static_cast<int>(reinterpret_cast<intptr_t>(lv_obj_get_user_data(btn)));
+    (void)recorder_audio_step_mic_analog_db(delta);
+    app->updateOptionsLabels();
+}
+
+void VoiceRecorder::mic_digital_step_cb(lv_event_t *e)
+{
+    auto *app = static_cast<VoiceRecorder *>(lv_event_get_user_data(e));
+    lv_obj_t *btn = static_cast<lv_obj_t *>(lv_event_get_target(e));
+    if (!app || !btn) {
+        return;
+    }
+    const int delta = static_cast<int>(reinterpret_cast<intptr_t>(lv_obj_get_user_data(btn)));
+    recorder_audio_settings_t cfg = {};
+    recorder_audio_get_settings(&cfg);
+    (void)recorder_audio_set_mic_digital_db(cfg.mic_digital_db + static_cast<float>(delta));
+    app->updateOptionsLabels();
+}
+
+void VoiceRecorder::play_boost_step_cb(lv_event_t *e)
+{
+    auto *app = static_cast<VoiceRecorder *>(lv_event_get_user_data(e));
+    lv_obj_t *btn = static_cast<lv_obj_t *>(lv_event_get_target(e));
+    if (!app || !btn) {
+        return;
+    }
+    const int delta = static_cast<int>(reinterpret_cast<intptr_t>(lv_obj_get_user_data(btn)));
+    recorder_audio_settings_t cfg = {};
+    recorder_audio_get_settings(&cfg);
+    (void)recorder_audio_set_playback_boost_db(cfg.playback_boost_db + static_cast<float>(delta));
+    app->updateOptionsLabels();
+}
+
+void VoiceRecorder::reset_options_cb(lv_event_t *e)
+{
+    auto *app = static_cast<VoiceRecorder *>(lv_event_get_user_data(e));
+    if (!app) {
+        return;
+    }
+    recorder_audio_reset_settings();
+    app->updateOptionsLabels();
+}
+
+void VoiceRecorder::open_options_cb(lv_event_t *e)
+{
+    auto *app = static_cast<VoiceRecorder *>(lv_event_get_user_data(e));
+    if (!app || !app->_tileview) {
+        return;
+    }
+    lv_tileview_set_tile_by_index(app->_tileview, 2, 0, LV_ANIM_ON);
+    app->updateTabs(2);
+    app->updateOptionsLabels();
 }
 
 void VoiceRecorder::confirm_cancel_cb(lv_event_t *e)

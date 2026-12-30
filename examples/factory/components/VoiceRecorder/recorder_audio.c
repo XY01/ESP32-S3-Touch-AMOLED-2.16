@@ -28,6 +28,7 @@
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "nvs.h"
 #include "storage_service.h"
 
 static const char *TAG = "recorder_audio";
@@ -36,13 +37,26 @@ static const char *TAG = "recorder_audio";
 #define SPIFFS_BASE_DIR       FACTORY_SPIFFS_MOUNT_POINT
 #define SPIFFS_PARTITION_LBL  "storage"
 
+#define REC_NVS_NAMESPACE     "vrec"
+#define REC_NVS_KEY_MIC_AG    "mic_ag"
+#define REC_NVS_KEY_MIC_DG    "mic_dg"
+#define REC_NVS_KEY_PLAY_VOL  "play_vol"
+#define REC_NVS_KEY_PLAY_BST  "play_bst"
+
 #define REC_SAMPLE_RATE       CODEC_VOICE_SAMPLE_RATE
 #define REC_BIT_WIDTH         CODEC_DEFAULT_BIT_WIDTH
 #define REC_TDM_SLOTS         CODEC_VOICE_INPUT_CHANNELS
 #define REC_MIC1_SLOT         0
 #define REC_MIC2_SLOT         2
-#define REC_MIC_ANALOG_DB     36.0f /* ES7210 GAIN_36DB (avoids es7210 get_db(33.0)->30dB quirk) */
-#define REC_MIC_DIGITAL_DB    3.0f  /* ES7210 ADC1/2 direct digital volume (0xC5 = +3.0 dB) */
+#define REC_MIC_ANALOG_DEF_IX 8     /* 36.0 dB (ES7210 GAIN_36DB; avoids es7210 get_db(33.0) quirk) */
+#define REC_MIC_DIGITAL_DEF   6.0f  /* ES7210 ADC1/2 direct digital boost (+6.0 dB) */
+#define REC_MIC_DIGITAL_MIN   0.0f
+#define REC_MIC_DIGITAL_MAX   24.0f
+#define REC_PLAY_VOL_DEF      90    /* ES8311 default speaker volume (%) */
+#define REC_PLAY_BOOST_DEF    12.0f /* Default soft-limited voice playback boost (+12 dB) */
+#define REC_PLAY_BOOST_MIN    0.0f
+#define REC_PLAY_BOOST_MAX    24.0f
+#define REC_PLAY_DAC_TRIM_DB  2.5f  /* Compensate ES8311 hw_gain (2.39 dB) so 100% = 0 dB (0xBF) */
 #define REC_SETTLE_READS      8     /* ~85 ms discard while ES7210 MICBIAS/HPF settles */
 #define REC_READ_FRAMES       256
 #define REC_RING_BYTES        (256 * 1024) /* Power of two: ~5.46s @ 24kHz mono 16-bit */
@@ -52,6 +66,12 @@ static const char *TAG = "recorder_audio";
 #define REC_WRITE_CHUNK       4096
 
 #define PLAY_CHUNK_FRAMES     512
+
+/* Valid ES7210 analog PGA gain steps avoiding es7210.c get_db(33.0)->30dB quirk. */
+static const float k_mic_analog_steps[] = {
+    0.0f, 6.0f, 12.0f, 18.0f, 24.0f, 27.0f, 30.0f, 34.5f, 36.0f, 37.5f,
+};
+#define MIC_ANALOG_STEP_COUNT ((int)(sizeof(k_mic_analog_steps) / sizeof(k_mic_analog_steps[0])))
 
 enum {
     EVT_REC_CAP_READY = BIT0,
@@ -97,6 +117,107 @@ static atomic_uint s_scan_gen = 0;
 static atomic_bool s_rec_stop_req = false;
 static atomic_bool s_rec_write_abort = false;
 static atomic_int s_seek_target_ms = -1;
+
+/* User-adjustable audio settings (stored in tenths of dB where fractional). */
+static bool s_settings_loaded = false;
+static atomic_int s_mic_analog_idx = REC_MIC_ANALOG_DEF_IX;
+static atomic_int s_mic_digital_db_x10 = (int)(REC_MIC_DIGITAL_DEF * 10.0f);
+static atomic_int s_play_boost_db_x10 = (int)(REC_PLAY_BOOST_DEF * 10.0f);
+static atomic_int s_play_vol = REC_PLAY_VOL_DEF;
+static atomic_uint s_rec_gain_gen = 0;
+
+static int find_nearest_analog_idx(float db)
+{
+    int best = REC_MIC_ANALOG_DEF_IX;
+    float best_diff = 1e9f;
+    for (int i = 0; i < MIC_ANALOG_STEP_COUNT; ++i) {
+        const float diff = fabsf(k_mic_analog_steps[i] - db);
+        if (diff < best_diff) {
+            best_diff = diff;
+            best = i;
+        }
+    }
+    return best;
+}
+
+static void save_settings_to_nvs(void)
+{
+    nvs_handle_t h = 0;
+    if (nvs_open(REC_NVS_NAMESPACE, NVS_READWRITE, &h) != ESP_OK) {
+        return;
+    }
+    const int idx = atomic_load(&s_mic_analog_idx);
+    const int16_t ag_x10 = (int16_t)lroundf(k_mic_analog_steps[idx] * 10.0f);
+    const int16_t dg_x10 = (int16_t)atomic_load(&s_mic_digital_db_x10);
+    const int16_t vol = (int16_t)atomic_load(&s_play_vol);
+    const int16_t bst_x10 = (int16_t)atomic_load(&s_play_boost_db_x10);
+
+    (void)nvs_set_i16(h, REC_NVS_KEY_MIC_AG, ag_x10);
+    (void)nvs_set_i16(h, REC_NVS_KEY_MIC_DG, dg_x10);
+    (void)nvs_set_i16(h, REC_NVS_KEY_PLAY_VOL, vol);
+    (void)nvs_set_i16(h, REC_NVS_KEY_PLAY_BST, bst_x10);
+    (void)nvs_commit(h);
+    nvs_close(h);
+}
+
+static void load_settings_from_nvs(void)
+{
+    if (s_settings_loaded) {
+        return;
+    }
+    s_settings_loaded = true;
+
+    int ag_idx = REC_MIC_ANALOG_DEF_IX;
+    int dg_x10 = (int)lroundf(REC_MIC_DIGITAL_DEF * 10.0f);
+    int vol = REC_PLAY_VOL_DEF;
+    int bst_x10 = (int)lroundf(REC_PLAY_BOOST_DEF * 10.0f);
+
+    nvs_handle_t h = 0;
+    if (nvs_open(REC_NVS_NAMESPACE, NVS_READONLY, &h) == ESP_OK) {
+        int16_t v = 0;
+        if (nvs_get_i16(h, REC_NVS_KEY_MIC_AG, &v) == ESP_OK) {
+            ag_idx = find_nearest_analog_idx((float)v / 10.0f);
+        }
+        if (nvs_get_i16(h, REC_NVS_KEY_MIC_DG, &v) == ESP_OK) {
+            int clamped = (int)v;
+            if (clamped < (int)(REC_MIC_DIGITAL_MIN * 10.0f)) {
+                clamped = (int)(REC_MIC_DIGITAL_MIN * 10.0f);
+            } else if (clamped > (int)(REC_MIC_DIGITAL_MAX * 10.0f)) {
+                clamped = (int)(REC_MIC_DIGITAL_MAX * 10.0f);
+            }
+            dg_x10 = clamped;
+        }
+        if (nvs_get_i16(h, REC_NVS_KEY_PLAY_VOL, &v) == ESP_OK) {
+            int clamped = (int)v;
+            if (clamped < 0) {
+                clamped = 0;
+            } else if (clamped > 100) {
+                clamped = 100;
+            }
+            vol = clamped;
+        }
+        if (nvs_get_i16(h, REC_NVS_KEY_PLAY_BST, &v) == ESP_OK) {
+            int clamped = (int)v;
+            if (clamped < (int)(REC_PLAY_BOOST_MIN * 10.0f)) {
+                clamped = (int)(REC_PLAY_BOOST_MIN * 10.0f);
+            } else if (clamped > (int)(REC_PLAY_BOOST_MAX * 10.0f)) {
+                clamped = (int)(REC_PLAY_BOOST_MAX * 10.0f);
+            }
+            bst_x10 = clamped;
+        }
+        nvs_close(h);
+    }
+
+    atomic_store(&s_mic_analog_idx, ag_idx);
+    atomic_store(&s_mic_digital_db_x10, dg_x10);
+    atomic_store(&s_play_vol, vol);
+    atomic_store(&s_play_boost_db_x10, bst_x10);
+    (void)session_codec_volume_set(vol, NULL);
+
+    ESP_LOGI(TAG, "Loaded audio settings: mic_analog=%.1fdB mic_dig=+%.1fdB play_vol=%d%% play_boost=+%.1fdB",
+             (double)k_mic_analog_steps[ag_idx], (double)dg_x10 / 10.0,
+             vol, (double)bst_x10 / 10.0);
+}
 
 /* Ring buffer shared between capture task (producer) and writer task (consumer). */
 static uint8_t *s_ring_buf = NULL;
@@ -494,6 +615,20 @@ static inline int16_t clamp_i16(int32_t sample)
     return (int16_t)sample;
 }
 
+/* C1-smooth soft-knee limiter: linear up to |y| <= knee, smoothly saturates toward ceiling. */
+static inline int16_t soft_limit_norm(float y, float knee, float ceiling)
+{
+    const float ay = fabsf(y);
+    float out = y;
+    if (ay > knee) {
+        const float excess = ay - knee;
+        const float headroom = ceiling - knee;
+        const float limited = knee + headroom * (excess / (excess + headroom));
+        out = (y < 0.0f) ? -limited : limited;
+    }
+    return clamp_i16((int32_t)lroundf(out * 32767.0f));
+}
+
 static void rec_capture_task(void *arg)
 {
     (void)arg;
@@ -519,6 +654,10 @@ static void rec_capture_task(void *arg)
     }
     acquired = true;
 
+    unsigned applied_gain_gen = atomic_load(&s_rec_gain_gen);
+    float analog_db = k_mic_analog_steps[atomic_load(&s_mic_analog_idx)];
+    float digital_db = (float)atomic_load(&s_mic_digital_db_x10) / 10.0f;
+
     ret = session_codec_init();
     if (ret == ESP_OK) {
         ret = session_codec_set_voice_fs(
@@ -532,10 +671,10 @@ static void rec_capture_task(void *arg)
     if (ret == ESP_OK) {
         /* Mute speaker DAC output while capturing so PA noise does not bleed into mics. */
         (void)session_codec_mute_set(true);
-        ret = session_codec_set_in_channel_gain(ES7210_PHYSICAL_FRONT_MIC_MASK, REC_MIC_ANALOG_DB);
+        ret = session_codec_set_in_channel_gain(ES7210_PHYSICAL_FRONT_MIC_MASK, analog_db);
     }
     if (ret == ESP_OK) {
-        ret = session_codec_set_adc_digital_gain(ES7210_PHYSICAL_FRONT_MIC_MASK, REC_MIC_DIGITAL_DB);
+        ret = session_codec_set_adc_digital_gain(ES7210_PHYSICAL_FRONT_MIC_MASK, digital_db);
     }
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Configure ES7210 capture failed: %s", esp_err_to_name(ret));
@@ -546,7 +685,7 @@ static void rec_capture_task(void *arg)
 
     ESP_LOGI(TAG, "Capture active: %u Hz, %u-bit, TDM slots 0+2 (MIC1+MIC2), analog=+%.1fdB, digital=+%.1fdB",
              (unsigned)REC_SAMPLE_RATE, (unsigned)REC_BIT_WIDTH,
-             (double)REC_MIC_ANALOG_DB, (double)REC_MIC_DIGITAL_DB);
+             (double)analog_db, (double)digital_db);
 
     /* Discard initial ADC startup frames while MICBIAS and HPF settle. */
     for (int i = 0; i < REC_SETTLE_READS && !atomic_load(&s_rec_stop_req); ++i) {
@@ -559,6 +698,17 @@ static void rec_capture_task(void *arg)
     uint64_t captured_frames = 0;
     int32_t session_peak = 0;
     while (!atomic_load(&s_rec_stop_req) && !atomic_load(&s_rec_write_abort)) {
+        const unsigned cur_gen = atomic_load(&s_rec_gain_gen);
+        if (cur_gen != applied_gain_gen) {
+            applied_gain_gen = cur_gen;
+            analog_db = k_mic_analog_steps[atomic_load(&s_mic_analog_idx)];
+            digital_db = (float)atomic_load(&s_mic_digital_db_x10) / 10.0f;
+            (void)session_codec_set_in_channel_gain(ES7210_PHYSICAL_FRONT_MIC_MASK, analog_db);
+            (void)session_codec_set_adc_digital_gain(ES7210_PHYSICAL_FRONT_MIC_MASK, digital_db);
+            ESP_LOGI(TAG, "Updated live capture gain: analog=+%.1fdB, digital=+%.1fdB",
+                     (double)analog_db, (double)digital_db);
+        }
+
         size_t bytes_read = 0;
         ret = session_i2s_read(raw, raw_bytes, &bytes_read, 1000);
         if (ret != ESP_OK || bytes_read < raw_bytes) {
@@ -574,8 +724,12 @@ static void rec_capture_task(void *arg)
         for (size_t i = 0; i < REC_READ_FRAMES; ++i) {
             const int32_t m1 = raw[i * REC_TDM_SLOTS + REC_MIC1_SLOT];
             const int32_t m2 = raw[i * REC_TDM_SLOTS + REC_MIC2_SLOT];
-            /* Sum both in-phase front mics without /2 attenuation (+6 dB coherent speech gain). */
-            const int16_t s = clamp_i16(m1 + m2);
+            /* Sum both in-phase front mics without /2 attenuation (+6 dB coherent speech gain),
+             * softly limiting only extreme peaks above -1.9 dBFS (0.80) to avoid flat-top clipping. */
+            const int32_t sum = m1 + m2;
+            const int16_t s = (sum >= -26214 && sum <= 26214)
+                                  ? (int16_t)sum
+                                  : soft_limit_norm((float)sum / 32768.0f, 0.80f, 0.98f);
             mono[i] = s;
             const int32_t mag = s < 0 ? -(int32_t)s : (int32_t)s;
             if (mag > session_peak) {
@@ -898,6 +1052,7 @@ static void play_task(void *arg)
 
         while (!(flags & (EVT_PLAY_RUN | EVT_PLAY_STOP))) {
             if (owns_codec) {
+                (void)session_codec_set_dac_gain_offset_db(0.0f);
                 (void)session_codec_dev_stop();
                 (void)audio_session_release(AUDIO_OWNER_VOICE_RECORDER);
                 owns_codec = false;
@@ -942,9 +1097,11 @@ static void play_task(void *arg)
             owns_codec = true;
             ret = session_codec_init();
             if (ret == ESP_OK) {
+                (void)session_codec_set_dac_gain_offset_db(REC_PLAY_DAC_TRIM_DB);
                 ret = session_codec_set_fs(info.sample_rate, 16, I2S_SLOT_MODE_STEREO);
             }
             if (ret != ESP_OK) {
+                (void)session_codec_set_dac_gain_offset_db(0.0f);
                 post_notice("Speaker init failed", true);
                 break;
             }
@@ -960,17 +1117,28 @@ static void play_task(void *arg)
         }
         data_pos += (uint32_t)(frames * frame_bytes);
 
+        const float boost_db = (float)atomic_load(&s_play_boost_db_x10) / 10.0f;
+        const bool apply_boost = (boost_db > 0.05f);
+        const float boost_gain = apply_boost ? powf(10.0f, boost_db / 20.0f) : 1.0f;
+        const float boost_scale = boost_gain / 32768.0f;
+
         /* Board has a single speaker on ES8311: duplicate mono to L+R backwards in-place. */
         if (info.channels == 1) {
-            update_peak_level(pcm_to_level(pcm, frames));
             for (size_t i = frames; i-- > 0;) {
-                const int16_t s = pcm[i];
+                int16_t s = pcm[i];
+                if (apply_boost) {
+                    s = soft_limit_norm((float)s * boost_scale, 0.65f, 0.96f);
+                }
                 pcm[2 * i] = s;
                 pcm[2 * i + 1] = s;
             }
+            update_peak_level(pcm_to_level(pcm, frames * 2));
         } else {
             for (size_t i = 0; i < frames; ++i) {
-                const int16_t mix = (int16_t)(((int32_t)pcm[2 * i] + (int32_t)pcm[2 * i + 1]) / 2);
+                int16_t mix = (int16_t)(((int32_t)pcm[2 * i] + (int32_t)pcm[2 * i + 1]) / 2);
+                if (apply_boost) {
+                    mix = soft_limit_norm((float)mix * boost_scale, 0.65f, 0.96f);
+                }
                 pcm[2 * i] = mix;
                 pcm[2 * i + 1] = mix;
             }
@@ -991,6 +1159,7 @@ static void play_task(void *arg)
 
 done:
     if (owns_codec) {
+        (void)session_codec_set_dac_gain_offset_db(0.0f);
         (void)session_codec_dev_stop();
         (void)audio_session_release(AUDIO_OWNER_VOICE_RECORDER);
     }
@@ -1031,7 +1200,91 @@ esp_err_t recorder_audio_init(void)
         );
         ESP_RETURN_ON_FALSE(ret == pdPASS, ESP_ERR_NO_MEM, TAG, "IO task creation failed");
     }
+    load_settings_from_nvs();
     return ESP_OK;
+}
+
+void recorder_audio_get_settings(recorder_audio_settings_t *out)
+{
+    if (!out) {
+        return;
+    }
+    load_settings_from_nvs();
+    const int idx = atomic_load(&s_mic_analog_idx);
+    out->mic_analog_db = k_mic_analog_steps[idx];
+    out->mic_digital_db = (float)atomic_load(&s_mic_digital_db_x10) / 10.0f;
+    out->playback_volume = session_codec_volume_get();
+    out->playback_boost_db = (float)atomic_load(&s_play_boost_db_x10) / 10.0f;
+}
+
+float recorder_audio_step_mic_analog_db(int step_delta)
+{
+    load_settings_from_nvs();
+    int idx = atomic_load(&s_mic_analog_idx) + step_delta;
+    if (idx < 0) {
+        idx = 0;
+    } else if (idx >= MIC_ANALOG_STEP_COUNT) {
+        idx = MIC_ANALOG_STEP_COUNT - 1;
+    }
+    atomic_store(&s_mic_analog_idx, idx);
+    atomic_fetch_add(&s_rec_gain_gen, 1);
+    save_settings_to_nvs();
+    return k_mic_analog_steps[idx];
+}
+
+float recorder_audio_set_mic_digital_db(float db)
+{
+    load_settings_from_nvs();
+    if (db < REC_MIC_DIGITAL_MIN) {
+        db = REC_MIC_DIGITAL_MIN;
+    } else if (db > REC_MIC_DIGITAL_MAX) {
+        db = REC_MIC_DIGITAL_MAX;
+    }
+    const int x10 = (int)lroundf(db * 10.0f);
+    atomic_store(&s_mic_digital_db_x10, x10);
+    atomic_fetch_add(&s_rec_gain_gen, 1);
+    save_settings_to_nvs();
+    return (float)x10 / 10.0f;
+}
+
+int recorder_audio_set_playback_volume(int volume)
+{
+    load_settings_from_nvs();
+    if (volume < 0) {
+        volume = 0;
+    } else if (volume > 100) {
+        volume = 100;
+    }
+    atomic_store(&s_play_vol, volume);
+    (void)session_codec_volume_set(volume, NULL);
+    save_settings_to_nvs();
+    return volume;
+}
+
+float recorder_audio_set_playback_boost_db(float db)
+{
+    load_settings_from_nvs();
+    if (db < REC_PLAY_BOOST_MIN) {
+        db = REC_PLAY_BOOST_MIN;
+    } else if (db > REC_PLAY_BOOST_MAX) {
+        db = REC_PLAY_BOOST_MAX;
+    }
+    const int x10 = (int)lroundf(db * 10.0f);
+    atomic_store(&s_play_boost_db_x10, x10);
+    save_settings_to_nvs();
+    return (float)x10 / 10.0f;
+}
+
+void recorder_audio_reset_settings(void)
+{
+    s_settings_loaded = true;
+    atomic_store(&s_mic_analog_idx, REC_MIC_ANALOG_DEF_IX);
+    atomic_store(&s_mic_digital_db_x10, (int)lroundf(REC_MIC_DIGITAL_DEF * 10.0f));
+    atomic_store(&s_play_vol, REC_PLAY_VOL_DEF);
+    atomic_store(&s_play_boost_db_x10, (int)lroundf(REC_PLAY_BOOST_DEF * 10.0f));
+    atomic_fetch_add(&s_rec_gain_gen, 1);
+    (void)session_codec_volume_set(REC_PLAY_VOL_DEF, NULL);
+    save_settings_to_nvs();
 }
 
 void recorder_audio_deinit(void)

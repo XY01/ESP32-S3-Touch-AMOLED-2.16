@@ -125,6 +125,17 @@ esp_err_t session_codec_volume_set(int volume, int *volume_set);
 int session_codec_volume_get(void);
 
 /**
+ * @brief Set an ES8311 DAC digital volume trim offset (dB) applied on top of
+ *        the active speaker volume setting when volume > 0.
+ *
+ * Compensates hardware gain headroom (e.g., +2.5 dB so 100% reaches 0.0 dB
+ * on ES8311 REG 0x32 = 0xBF). Callers should reset to 0.0f when done.
+ *
+ * @param offset_db: Trim offset in dB (-12.0 .. +12.0 dB)
+ */
+esp_err_t session_codec_set_dac_gain_offset_db(float offset_db);
+
+/**
  * @brief Stop I2S function.
  *
  * @return
