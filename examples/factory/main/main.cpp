@@ -24,6 +24,7 @@
 #include "nvs_flash.h"
 
 #include "Gallery.hpp"
+#include "Jot.hpp"
 #include "Motion.hpp"
 #include "Settings.hpp"
 #include "SpecAnalyzer.hpp"
@@ -585,6 +586,7 @@ extern "C" void app_main(void)
         {"Motion",     []() -> systems::base::App * { return Motion::requestInstance(); }},
         {"Spectrum",   []() -> systems::base::App * { return SpecAnalyzer::requestInstance(); }},
         {"Recorder",   []() -> systems::base::App * { return VoiceRecorder::requestInstance(); }},
+        {"Jot",        []() -> systems::base::App * { return Jot::requestInstance(); }},
         {"Settings",   []() -> systems::base::App * { return Settings::requestInstance(); }},
     };
     for (size_t i = 0; i < std::size(shortcuts); ++i) {

@@ -98,6 +98,20 @@ esp_err_t import_config_from_sd(char *summary, size_t summary_size);
  */
 esp_err_t reset_keys();
 
+/**
+ * Resolve a tailnet hostname via MicroLink MagicDNS (falling back to
+ * fallback_ip if non-empty), trigger a WireGuard handshake if needed,
+ * and wait up to timeout_ms (or until *abort_flag becomes true) for an
+ * active WireGuard session to that peer.
+ */
+esp_err_t ensure_peer_ready(
+    const char *hostname,
+    const char *fallback_ip,
+    uint32_t timeout_ms,
+    const volatile bool *abort_flag,
+    char *out_ip_str,
+    size_t out_ip_str_size);
+
 /** Short human-readable label for a State value. */
 const char *state_label(State state);
 

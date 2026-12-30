@@ -20,6 +20,7 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "microlink.h"
+#include "microlink_internal.h"
 #include "nvs.h"
 #include "storage_service.h"
 #include "system_status.hpp"
@@ -37,6 +38,7 @@ constexpr char NVS_KEY_AUTO_START[] = "auto_start";
 
 constexpr char SD_CFG_PATH[] = STORAGE_SERVICE_MOUNT_POINT "/tailscale.cfg";
 constexpr char SD_KEY_PATH[] = STORAGE_SERVICE_MOUNT_POINT "/tailscale_key.txt";
+constexpr char DEFAULT_PRIORITY_PEER_IP[] = "100.92.148.41";
 
 constexpr uint32_t WORKER_STACK_BYTES = 6144;
 constexpr UBaseType_t WORKER_PRIO = 4;
@@ -159,6 +161,12 @@ public:
         if (worker_mutex_ == nullptr) {
             worker_mutex_ = xSemaphoreCreateMutex();
             if (worker_mutex_ == nullptr) {
+                return ESP_ERR_NO_MEM;
+            }
+        }
+        if (ml_mutex_ == nullptr) {
+            ml_mutex_ = xSemaphoreCreateMutex();
+            if (ml_mutex_ == nullptr) {
                 return ESP_ERR_NO_MEM;
             }
         }
@@ -476,6 +484,87 @@ public:
         return ESP_OK;
     }
 
+    esp_err_t ensure_peer_ready(
+        const char *hostname,
+        const char *fallback_ip,
+        uint32_t timeout_ms,
+        const volatile bool *abort_flag,
+        char *out_ip_str,
+        size_t out_ip_str_size)
+    {
+        if (!initialized_.load() || ml_mutex_ == nullptr) {
+            return ESP_ERR_INVALID_STATE;
+        }
+        if (out_ip_str == nullptr || out_ip_str_size < 16) {
+            return ESP_ERR_INVALID_ARG;
+        }
+        out_ip_str[0] = '\0';
+
+        const TickType_t start_tick = xTaskGetTickCount();
+        const TickType_t timeout_ticks = pdMS_TO_TICKS(timeout_ms > 0 ? timeout_ms : 15000);
+        uint32_t next_handshake_ms = 0;
+        bool triggered_once = false;
+
+        for (;;) {
+            if (abort_flag != nullptr && *abort_flag) {
+                return ESP_ERR_INVALID_STATE;
+            }
+
+            bool connected = false;
+            bool peer_up = false;
+            uint32_t peer_ip = 0;
+            const uint32_t elapsed_ms = pdTICKS_TO_MS(xTaskGetTickCount() - start_tick);
+
+            xSemaphoreTake(ml_mutex_, portMAX_DELAY);
+            microlink_t *ml = ml_;
+            if (ml != nullptr && microlink_is_connected(ml)) {
+                connected = true;
+                if (hostname != nullptr && hostname[0] != '\0') {
+                    peer_ip = microlink_resolve(ml, hostname);
+                }
+                if (peer_ip == 0 && fallback_ip != nullptr && fallback_ip[0] != '\0') {
+                    peer_ip = microlink_parse_ip(fallback_ip);
+                }
+                if (peer_ip != 0) {
+                    peer_up = ml_wg_mgr_peer_is_up(ml, peer_ip);
+                    if (!peer_up && (!triggered_once || elapsed_ms >= next_handshake_ms)) {
+                        esp_err_t hs_err = ml_wg_mgr_post_request(
+                            ml, ml_peer_update_t::ML_PEER_REQ_HANDSHAKE, peer_ip);
+                        ml_wg_mgr_wake(ml);
+                        if (hs_err != ESP_OK) {
+                            ESP_LOGW(TAG, "Handshake request failed: %s", esp_err_to_name(hs_err));
+                        }
+                        triggered_once = true;
+                        next_handshake_ms = elapsed_ms + 4000;
+                    }
+                }
+            }
+            xSemaphoreGive(ml_mutex_);
+
+            if (!connected) {
+                return ESP_ERR_INVALID_STATE;
+            }
+            if (peer_ip == 0) {
+                return ESP_ERR_NOT_FOUND;
+            }
+            if (peer_up) {
+                microlink_ip_to_str(peer_ip, out_ip_str);
+                ESP_LOGI(TAG, "Peer %s ready (%s) in %lu ms",
+                         hostname && hostname[0] ? hostname : out_ip_str,
+                         out_ip_str, static_cast<unsigned long>(elapsed_ms));
+                return ESP_OK;
+            }
+            if ((xTaskGetTickCount() - start_tick) >= timeout_ticks) {
+                ESP_LOGW(TAG, "Peer %s WireGuard handshake timed out after %lu ms",
+                         hostname && hostname[0] ? hostname : fallback_ip,
+                         static_cast<unsigned long>(elapsed_ms));
+                return ESP_ERR_TIMEOUT;
+            }
+
+            vTaskDelay(pdMS_TO_TICKS(200));
+        }
+    }
+
     esp_err_t reset_keys()
     {
         if (!initialized_.load()) {
@@ -693,12 +782,20 @@ private:
 
     void stop_and_destroy_ml()
     {
-        if (ml_ == nullptr) {
+        microlink_t *instance = nullptr;
+        if (ml_mutex_ != nullptr) {
+            xSemaphoreTake(ml_mutex_, portMAX_DELAY);
+            instance = ml_;
+            ml_ = nullptr;
+            xSemaphoreGive(ml_mutex_);
+        } else {
+            instance = ml_;
+            ml_ = nullptr;
+        }
+        if (instance == nullptr) {
             return;
         }
         ESP_LOGI(TAG, "Stopping MicroLink...");
-        microlink_t *instance = ml_;
-        ml_ = nullptr;
         microlink_set_state_callback(instance, nullptr, nullptr);
         microlink_set_peer_callback(instance, nullptr, nullptr);
         microlink_destroy(instance);
@@ -743,6 +840,7 @@ private:
         ml_cfg.enable_stun = true;
         ml_cfg.enable_disco = true;
         ml_cfg.max_peers = 16;
+        ml_cfg.priority_peer_ip = microlink_parse_ip(DEFAULT_PRIORITY_PEER_IP);
 
         ESP_LOGI(TAG, "Starting MicroLink (device=%s, auth=%s)",
                  ml_cfg.device_name ? ml_cfg.device_name : microlink_default_device_name(),
@@ -754,8 +852,8 @@ private:
         snprintf(snapshot_.status_detail, sizeof(snapshot_.status_detail), "Initializing VPN...");
         portEXIT_CRITICAL(&snap_mux_);
 
-        ml_ = microlink_init(&ml_cfg);
-        if (ml_ == nullptr) {
+        microlink_t *created = microlink_init(&ml_cfg);
+        if (created == nullptr) {
             ESP_LOGE(TAG, "microlink_init failed");
             portENTER_CRITICAL(&snap_mux_);
             snapshot_.state = State::ERROR;
@@ -764,10 +862,18 @@ private:
             return;
         }
 
-        microlink_set_state_callback(ml_, &Service::on_ml_state, this);
-        microlink_set_peer_callback(ml_, &Service::on_ml_peer, this);
+        if (ml_mutex_ != nullptr) {
+            xSemaphoreTake(ml_mutex_, portMAX_DELAY);
+            ml_ = created;
+            xSemaphoreGive(ml_mutex_);
+        } else {
+            ml_ = created;
+        }
 
-        const esp_err_t err = microlink_start(ml_);
+        microlink_set_state_callback(created, &Service::on_ml_state, this);
+        microlink_set_peer_callback(created, &Service::on_ml_peer, this);
+
+        const esp_err_t err = microlink_start(created);
         if (err != ESP_OK) {
             ESP_LOGE(TAG, "microlink_start failed: %s", esp_err_to_name(err));
             stop_and_destroy_ml();
@@ -779,7 +885,7 @@ private:
             return;
         }
 
-        update_from_microlink(ml_, microlink_get_state(ml_));
+        update_from_microlink(created, microlink_get_state(created));
     }
 
     static void worker_entry(void *arg)
@@ -889,6 +995,7 @@ private:
 
     SemaphoreHandle_t cfg_mutex_ = nullptr;
     SemaphoreHandle_t worker_mutex_ = nullptr;
+    SemaphoreHandle_t ml_mutex_ = nullptr;
     portMUX_TYPE snap_mux_ = portMUX_INITIALIZER_UNLOCKED;
 
     esp_event_handler_instance_t ip_event_handle_ = nullptr;
@@ -959,6 +1066,18 @@ esp_err_t import_config_from_sd(char *summary, size_t summary_size)
 esp_err_t reset_keys()
 {
     return service().reset_keys();
+}
+
+esp_err_t ensure_peer_ready(
+    const char *hostname,
+    const char *fallback_ip,
+    uint32_t timeout_ms,
+    const volatile bool *abort_flag,
+    char *out_ip_str,
+    size_t out_ip_str_size)
+{
+    return service().ensure_peer_ready(
+        hostname, fallback_ip, timeout_ms, abort_flag, out_ip_str, out_ip_str_size);
 }
 
 const char *state_label(State state)

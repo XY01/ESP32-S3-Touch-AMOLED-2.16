@@ -22,3 +22,8 @@ release-dist/
 .roo/
 .cline/
 .aider*
+
+# Local Jot credentials
+jot.cfg
+jot_token.txt
+*.token

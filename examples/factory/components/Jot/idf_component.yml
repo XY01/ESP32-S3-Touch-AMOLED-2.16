@@ -1,0 +1,4 @@
+version: "0.1.0"
+description: "Jot voice capture, transcription, and routing app over Tailscale"
+dependencies:
+  idf: ">=5.5"

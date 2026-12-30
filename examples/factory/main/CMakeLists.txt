@@ -7,6 +7,7 @@ idf_component_register(
         audio_session
         espressif__esp_lvgl_adapter
         Gallery
+        Jot
         Motion
         rtc_service
         Settings

@@ -91,6 +91,8 @@ const char *audio_owner_name(audio_owner_t owner)
         return "SpecAnalyzer";
     case AUDIO_OWNER_VOICE_RECORDER:
         return "VoiceRecorder";
+    case AUDIO_OWNER_JOT:
+        return "Jot";
     case AUDIO_OWNER_DIAGNOSTICS:
         return "Diagnostics";
     case AUDIO_OWNER_MAX:

@@ -1,0 +1,1576 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Waveshare
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+#include "Jot.hpp"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+#include "app_fonts.h"
+#include "esp_heap_caps.h"
+#include "esp_log.h"
+#include "jot_ts_bridge.h"
+
+LV_IMG_DECLARE(img_app_jot);
+
+namespace esp_brookesia::apps {
+
+namespace {
+
+constexpr char TAG[] = "JotApp";
+
+constexpr uint32_t COL_BG       = 0x080C12;
+constexpr uint32_t COL_CARD     = 0x151C28;
+constexpr uint32_t COL_CARD_ALT = 0x1D283A;
+constexpr uint32_t COL_SURFACE  = 0x101622;
+constexpr uint32_t COL_BORDER   = 0x263144;
+constexpr uint32_t COL_BTN      = 0x232D3F;
+constexpr uint32_t COL_TEXT     = 0xF7F9FA;
+constexpr uint32_t COL_MUTED    = 0x8D9BB0;
+constexpr uint32_t COL_DIM      = 0x6E7B8F;
+constexpr uint32_t COL_CYAN     = 0x48BCFF;
+constexpr uint32_t COL_GREEN    = 0x5CE07E;
+constexpr uint32_t COL_AMBER    = 0xFFB74D;
+constexpr uint32_t COL_RED      = 0xE53946;
+constexpr uint32_t COL_ERR      = 0xF06A6A;
+constexpr uint32_t COL_UNDO_BG  = 0x2B2028;
+constexpr uint32_t COL_UNDO_FG  = 0xFF7B85;
+
+const lv_font_t *text_font_20()
+{
+    const lv_font_t *f = app_font_text_20();
+    return f != nullptr ? f : &lv_font_montserrat_20;
+}
+
+void format_elapsed(uint32_t ms, char *out, size_t out_size)
+{
+    const uint32_t total_sec = ms / 1000;
+    const uint32_t mins = total_sec / 60;
+    const uint32_t secs = total_sec % 60;
+    const uint32_t tenths = (ms % 1000) / 100;
+    snprintf(out, out_size, "%02lu:%02lu.%lu",
+             static_cast<unsigned long>(mins),
+             static_cast<unsigned long>(secs),
+             static_cast<unsigned long>(tenths));
+}
+
+void configure_ascii_keyboard(lv_obj_t *keyboard)
+{
+    static constexpr const char *lower[] = {
+        "1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "\n",
+        "q", "w", "e", "r", "t", "y", "u", "i", "o", "p", "\n",
+        "a", "s", "d", "f", "g", "h", "j", "k", "l", "-", "\n",
+        "ABC", "z", "x", "c", "v", "b", "n", "m", ".", LV_SYMBOL_BACKSPACE, "\n",
+        LV_SYMBOL_CLOSE, "1#", LV_SYMBOL_LEFT, " ", LV_SYMBOL_RIGHT, LV_SYMBOL_OK, ""
+    };
+    static constexpr const char *upper[] = {
+        "1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "\n",
+        "Q", "W", "E", "R", "T", "Y", "U", "I", "O", "P", "\n",
+        "A", "S", "D", "F", "G", "H", "J", "K", "L", "_", "\n",
+        "abc", "Z", "X", "C", "V", "B", "N", "M", ".", LV_SYMBOL_BACKSPACE, "\n",
+        LV_SYMBOL_CLOSE, "1#", LV_SYMBOL_LEFT, " ", LV_SYMBOL_RIGHT, LV_SYMBOL_OK, ""
+    };
+    static constexpr const char *symbols[] = {
+        "!", "@", "#", "$", "%", "^", "&", "*", "(", ")", "\n",
+        "_", "-", "+", "=", "/", "\\", "|", "[", "]", ":", "\n",
+        "{", "}", ";", "'", "\"", "`", "~", ",", ".", "?", "\n",
+        "ABC", "<", ">", "@", "-", "_", ".", "/", ":", LV_SYMBOL_BACKSPACE, "\n",
+        LV_SYMBOL_CLOSE, "abc", LV_SYMBOL_LEFT, " ", LV_SYMBOL_RIGHT, LV_SYMBOL_OK, ""
+    };
+    constexpr uint32_t tap = static_cast<uint32_t>(LV_BUTTONMATRIX_CTRL_NO_REPEAT) |
+                             static_cast<uint32_t>(LV_BUTTONMATRIX_CTRL_CLICK_TRIG);
+    constexpr uint32_t special = tap | static_cast<uint32_t>(LV_BUTTONMATRIX_CTRL_CHECKED);
+    constexpr auto key = static_cast<lv_buttonmatrix_ctrl_t>(tap | 1);
+    constexpr auto action = static_cast<lv_buttonmatrix_ctrl_t>(special | 1);
+    constexpr auto space = static_cast<lv_buttonmatrix_ctrl_t>(tap | 3);
+    constexpr auto submit = static_cast<lv_buttonmatrix_ctrl_t>(special | 2);
+    static constexpr lv_buttonmatrix_ctrl_t controls[] = {
+        key, key, key, key, key, key, key, key, key, key,
+        key, key, key, key, key, key, key, key, key, key,
+        key, key, key, key, key, key, key, key, key, key,
+        action, key, key, key, key, key, key, key, key, LV_BUTTONMATRIX_CTRL_WIDTH_1,
+        action, action, action, space, action, submit
+    };
+    lv_keyboard_set_map(keyboard, LV_KEYBOARD_MODE_TEXT_LOWER, lower, controls);
+    lv_keyboard_set_map(keyboard, LV_KEYBOARD_MODE_TEXT_UPPER, upper, controls);
+    lv_keyboard_set_map(keyboard, LV_KEYBOARD_MODE_SPECIAL, symbols, controls);
+}
+
+lv_obj_t *make_btn(
+    lv_obj_t *parent, int w, int h, uint32_t bg, uint32_t border,
+    const char *text, uint32_t text_col, const lv_font_t *font,
+    lv_event_cb_t cb, void *user_data)
+{
+    lv_obj_t *btn = lv_button_create(parent);
+    lv_obj_set_size(btn, w, h);
+    lv_obj_set_style_radius(btn, 14, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(btn, lv_color_hex(bg), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(btn, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_border_width(btn, border ? 1 : 0, LV_PART_MAIN);
+    lv_obj_set_style_border_color(btn, lv_color_hex(border), LV_PART_MAIN);
+    lv_obj_set_style_shadow_width(btn, 0, LV_PART_MAIN);
+    lv_obj_set_style_pad_all(btn, 6, LV_PART_MAIN);
+    lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, user_data);
+
+    lv_obj_t *lbl = lv_label_create(btn);
+    lv_label_set_text(lbl, text);
+    lv_obj_set_style_text_font(lbl, font, LV_PART_MAIN);
+    lv_obj_set_style_text_color(lbl, lv_color_hex(text_col), LV_PART_MAIN);
+    lv_obj_center(lbl);
+    return btn;
+}
+
+} // namespace
+
+Jot *Jot::_instance = nullptr;
+
+Jot *Jot::requestInstance(bool use_status_bar, bool use_navigation_bar)
+{
+    if (_instance == nullptr) {
+        _instance = new Jot(use_status_bar, use_navigation_bar);
+    }
+    return _instance;
+}
+
+Jot::Jot(bool use_status_bar, bool use_navigation_bar)
+    : App("Jot", &img_app_jot, true, use_status_bar, use_navigation_bar)
+{
+}
+
+Jot::~Jot()
+{
+    if (_instance == this) {
+        _instance = nullptr;
+    }
+    free(_snap);
+    _snap = nullptr;
+}
+
+bool Jot::init(void)
+{
+    return true;
+}
+
+bool Jot::deinit(void)
+{
+    return true;
+}
+
+bool Jot::run(void)
+{
+    if (_snap == nullptr) {
+        _snap = static_cast<jot_snapshot_t *>(
+            heap_caps_calloc(1, sizeof(jot_snapshot_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (_snap == nullptr) {
+            _snap = static_cast<jot_snapshot_t *>(calloc(1, sizeof(jot_snapshot_t)));
+        }
+    }
+    if (_snap == nullptr) {
+        ESP_LOGE(TAG, "Failed to allocate Jot snapshot buffer");
+        return false;
+    }
+
+    if (jot_backend_start() != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to start Jot backend");
+        return false;
+    }
+
+    _rendered_once = false;
+    _last_notice_rev = 0;
+    _notice_hide_tick = 0;
+    memset(_wave_history, 0, sizeof(_wave_history));
+    createUi();
+
+    if (_timer == nullptr) {
+        _timer = lv_timer_create(timer_cb, UI_REFRESH_MS, this);
+    }
+    return true;
+}
+
+bool Jot::pause(void)
+{
+    jot_backend_pause();
+    if (_timer != nullptr) {
+        lv_timer_pause(_timer);
+    }
+    return true;
+}
+
+bool Jot::resume(void)
+{
+    if (_timer != nullptr) {
+        lv_timer_resume(_timer);
+    }
+    _rendered_once = false;
+    return true;
+}
+
+bool Jot::back(void)
+{
+    if (_kb_overlay != nullptr) {
+        hideKeyboard();
+        return true;
+    }
+    if (_cfg_overlay != nullptr) {
+        hideConfigSheet();
+        return true;
+    }
+    if (_snap != nullptr && _snap->state == JOT_STATE_ERROR_CAPTURE) {
+        jot_backend_back_to_review();
+        return true;
+    }
+    notifyCoreClosed();
+    return true;
+}
+
+bool Jot::close(void)
+{
+    if (_timer != nullptr) {
+        lv_timer_delete(_timer);
+        _timer = nullptr;
+    }
+    jot_backend_stop();
+    destroyUi();
+    return true;
+}
+
+void Jot::createUi(void)
+{
+    app_fonts_acquire();
+
+    _root = lv_obj_create(lv_scr_act());
+    lv_obj_remove_style_all(_root);
+    lv_obj_set_size(_root, 480, 480);
+    lv_obj_set_style_bg_color(_root, lv_color_hex(COL_BG), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(_root, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_clear_flag(_root, LV_OBJ_FLAG_SCROLLABLE);
+
+    /* Top Header (0..56 px) */
+    lv_obj_t *header = lv_obj_create(_root);
+    lv_obj_remove_style_all(header);
+    lv_obj_set_size(header, 480, 56);
+    lv_obj_set_pos(header, 0, 0);
+    lv_obj_set_style_bg_color(header, lv_color_hex(0x0C1119), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(header, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_border_side(header, LV_BORDER_SIDE_BOTTOM, LV_PART_MAIN);
+    lv_obj_set_style_border_width(header, 1, LV_PART_MAIN);
+    lv_obj_set_style_border_color(header, lv_color_hex(0x1D2635), LV_PART_MAIN);
+    lv_obj_clear_flag(header, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *title = lv_label_create(header);
+    lv_label_set_text(title, "Jot");
+    lv_obj_set_style_text_font(title, &lv_font_montserrat_22, LV_PART_MAIN);
+    lv_obj_set_style_text_color(title, lv_color_hex(COL_TEXT), LV_PART_MAIN);
+    lv_obj_align(title, LV_ALIGN_LEFT_MID, 16, 0);
+
+    lv_obj_t *badge = lv_obj_create(header);
+    lv_obj_remove_style_all(badge);
+    lv_obj_set_size(badge, 54, 24);
+    lv_obj_set_style_radius(badge, 8, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(badge, lv_color_hex(0x1A2433), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(badge, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_align(badge, LV_ALIGN_LEFT_MID, 64, 1);
+    lv_obj_t *badge_lbl = lv_label_create(badge);
+    lv_label_set_text(badge_lbl, "brad");
+    lv_obj_set_style_text_font(badge_lbl, &lv_font_montserrat_14, LV_PART_MAIN);
+    lv_obj_set_style_text_color(badge_lbl, lv_color_hex(COL_MUTED), LV_PART_MAIN);
+    lv_obj_center(badge_lbl);
+
+    _ts_pill = lv_button_create(header);
+    lv_obj_set_size(_ts_pill, 164, 34);
+    lv_obj_align(_ts_pill, LV_ALIGN_RIGHT_MID, -62, 0);
+    lv_obj_set_style_radius(_ts_pill, 17, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(_ts_pill, lv_color_hex(COL_CARD), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(_ts_pill, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_border_width(_ts_pill, 1, LV_PART_MAIN);
+    lv_obj_set_style_border_color(_ts_pill, lv_color_hex(COL_BORDER), LV_PART_MAIN);
+    lv_obj_set_style_shadow_width(_ts_pill, 0, LV_PART_MAIN);
+    lv_obj_set_style_pad_hor(_ts_pill, 10, LV_PART_MAIN);
+    lv_obj_set_flex_flow(_ts_pill, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(_ts_pill, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(_ts_pill, 6, LV_PART_MAIN);
+    lv_obj_add_event_cb(_ts_pill, ts_pill_cb, LV_EVENT_CLICKED, this);
+
+    _ts_dot = lv_obj_create(_ts_pill);
+    lv_obj_remove_style_all(_ts_dot);
+    lv_obj_set_size(_ts_dot, 8, 8);
+    lv_obj_set_style_radius(_ts_dot, LV_RADIUS_CIRCLE, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(_ts_dot, lv_color_hex(COL_ERR), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(_ts_dot, LV_OPA_COVER, LV_PART_MAIN);
+
+    _ts_label = lv_label_create(_ts_pill);
+    lv_label_set_text(_ts_label, "VPN Off");
+    lv_label_set_long_mode(_ts_label, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_set_style_text_font(_ts_label, &lv_font_montserrat_14, LV_PART_MAIN);
+    lv_obj_set_style_text_color(_ts_label, lv_color_hex(COL_TEXT), LV_PART_MAIN);
+
+    _gear_btn = make_btn(
+        header, 44, 44, COL_CARD, COL_BORDER, LV_SYMBOL_SETTINGS,
+        COL_TEXT, &lv_font_montserrat_20, gear_btn_cb, this);
+    lv_obj_align(_gear_btn, LV_ALIGN_RIGHT_MID, -10, 0);
+
+    /* Active content area (y = 56..458, reserving bottom 22px for home swipe gesture) */
+    _content = lv_obj_create(_root);
+    lv_obj_remove_style_all(_content);
+    lv_obj_set_size(_content, 480, 402);
+    lv_obj_set_pos(_content, 0, 56);
+    lv_obj_clear_flag(_content, LV_OBJ_FLAG_SCROLLABLE);
+
+    _view_container = lv_obj_create(_content);
+    lv_obj_remove_style_all(_view_container);
+    lv_obj_set_size(_view_container, 480, 402);
+    lv_obj_set_pos(_view_container, 0, 0);
+    lv_obj_clear_flag(_view_container, LV_OBJ_FLAG_SCROLLABLE);
+
+    /* Floating transient toast banner */
+    _notice_banner = lv_obj_create(_root);
+    lv_obj_remove_style_all(_notice_banner);
+    lv_obj_set_size(_notice_banner, 420, 36);
+    lv_obj_set_pos(_notice_banner, 30, 62);
+    lv_obj_set_style_radius(_notice_banner, 18, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(_notice_banner, lv_color_hex(0x1E2D3D), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(_notice_banner, LV_OPA_90, LV_PART_MAIN);
+    lv_obj_set_style_border_width(_notice_banner, 1, LV_PART_MAIN);
+    lv_obj_set_style_border_color(_notice_banner, lv_color_hex(COL_CYAN), LV_PART_MAIN);
+    lv_obj_add_flag(_notice_banner, LV_OBJ_FLAG_HIDDEN);
+
+    _notice_label = lv_label_create(_notice_banner);
+    lv_label_set_text(_notice_label, "");
+    lv_label_set_long_mode(_notice_label, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_set_width(_notice_label, 396);
+    lv_obj_set_style_text_align(_notice_label, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
+    lv_obj_set_style_text_font(_notice_label, &lv_font_montserrat_14, LV_PART_MAIN);
+    lv_obj_set_style_text_color(_notice_label, lv_color_hex(COL_TEXT), LV_PART_MAIN);
+    lv_obj_center(_notice_label);
+
+    updateTopStatus();
+    jot_backend_get_snapshot(_snap);
+    rebuildView(*_snap);
+}
+
+void Jot::destroyUi(void)
+{
+    _kb_overlay = nullptr;
+    _kb_title = nullptr;
+    _kb_ta = nullptr;
+    _kb = nullptr;
+    _kb_mode = KbMode::None;
+
+    _cfg_overlay = nullptr;
+    _cfg_ts_switch = nullptr;
+    _cfg_ts_val = nullptr;
+    _cfg_token_val = nullptr;
+    _cfg_server_val = nullptr;
+    _cfg_clear_btn = nullptr;
+    _cfg_clear_label = nullptr;
+
+    _timer_label = nullptr;
+    _stage_label = nullptr;
+    _progress_bar = nullptr;
+    _stage_elapsed_label = nullptr;
+    for (size_t i = 0; i < WAVE_BAR_COUNT; ++i) {
+        _wave_bars[i] = nullptr;
+    }
+
+    if (_root != nullptr) {
+        lv_obj_del(_root);
+        _root = nullptr;
+    }
+    _ts_pill = nullptr;
+    _ts_dot = nullptr;
+    _ts_label = nullptr;
+    _gear_btn = nullptr;
+    _content = nullptr;
+    _view_container = nullptr;
+    _notice_banner = nullptr;
+    _notice_label = nullptr;
+
+    app_fonts_release();
+}
+
+void Jot::updateTopStatus(void)
+{
+    if (_ts_dot == nullptr || _ts_label == nullptr) {
+        return;
+    }
+    jot_net_status_t net = {};
+    jot_ts_get_net_status(&net);
+
+    uint32_t dot_col = COL_ERR;
+    const char *label = "VPN Off";
+    if (!net.wifi_connected) {
+        dot_col = COL_ERR;
+        label = "No Wi-Fi";
+    } else {
+        switch (net.ts_state) {
+        case JOT_TS_CONNECTED:
+            dot_col = COL_GREEN;
+            label = "Tailnet";
+            break;
+        case JOT_TS_CONNECTING:
+        case JOT_TS_WAITING_WIFI:
+            dot_col = COL_AMBER;
+            label = "Connecting...";
+            break;
+        case JOT_TS_NEEDS_LOGIN:
+            dot_col = COL_AMBER;
+            label = "Login QR";
+            break;
+        case JOT_TS_ERROR:
+            dot_col = COL_ERR;
+            label = "VPN Error";
+            break;
+        case JOT_TS_OFF:
+        default:
+            dot_col = COL_ERR;
+            label = "VPN Off";
+            break;
+        }
+    }
+    lv_obj_set_style_bg_color(_ts_dot, lv_color_hex(dot_col), LV_PART_MAIN);
+    lv_label_set_text(_ts_label, label);
+}
+
+void Jot::updateNotice(const jot_snapshot_t &snap)
+{
+    if (_notice_banner == nullptr || _notice_label == nullptr) {
+        return;
+    }
+    const uint32_t now = lv_tick_get();
+    if (snap.notice_rev != _last_notice_rev && snap.notice_msg[0]) {
+        _last_notice_rev = snap.notice_rev;
+        _notice_hide_tick = now + 3200;
+        lv_label_set_text(_notice_label, snap.notice_msg);
+        lv_obj_set_style_border_color(
+            _notice_banner,
+            lv_color_hex(snap.notice_is_error ? COL_ERR : COL_CYAN),
+            LV_PART_MAIN);
+        lv_obj_clear_flag(_notice_banner, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_move_foreground(_notice_banner);
+    }
+    if (_notice_hide_tick != 0 && static_cast<int32_t>(now - _notice_hide_tick) >= 0) {
+        _notice_hide_tick = 0;
+        lv_obj_add_flag(_notice_banner, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+void Jot::rebuildView(const jot_snapshot_t &snap)
+{
+    if (_view_container == nullptr) {
+        return;
+    }
+    _timer_label = nullptr;
+    _stage_label = nullptr;
+    _progress_bar = nullptr;
+    _stage_elapsed_label = nullptr;
+    for (size_t i = 0; i < WAVE_BAR_COUNT; ++i) {
+        _wave_bars[i] = nullptr;
+    }
+
+    lv_obj_clean(_view_container);
+
+    switch (snap.state) {
+    case JOT_STATE_SETUP_NEEDED:
+        buildSetupView(_view_container);
+        break;
+    case JOT_STATE_IDLE:
+        buildIdleView(_view_container);
+        break;
+    case JOT_STATE_RECORDING:
+        buildRecordingView(_view_container);
+        break;
+    case JOT_STATE_TRANSCRIBING:
+        buildProgressView(_view_container, true, snap);
+        break;
+    case JOT_STATE_ERROR_TRANSCRIBE:
+        buildErrorView(_view_container, true, snap);
+        break;
+    case JOT_STATE_REVIEW:
+        buildReviewView(_view_container, snap);
+        break;
+    case JOT_STATE_SENDING_ROUTING:
+        buildProgressView(_view_container, false, snap);
+        break;
+    case JOT_STATE_ERROR_CAPTURE:
+        buildErrorView(_view_container, false, snap);
+        break;
+    case JOT_STATE_ROUTED:
+        buildRoutedView(_view_container, snap);
+        break;
+    }
+
+    _rendered_once = true;
+    _rendered_rev = snap.state_rev;
+    _rendered_state = snap.state;
+}
+
+void Jot::buildSetupView(lv_obj_t *parent)
+{
+    lv_obj_t *card = lv_obj_create(parent);
+    lv_obj_remove_style_all(card);
+    lv_obj_set_size(card, 456, 332);
+    lv_obj_set_pos(card, 12, 34);
+    lv_obj_set_style_radius(card, 18, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(card, lv_color_hex(COL_CARD), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(card, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_border_width(card, 1, LV_PART_MAIN);
+    lv_obj_set_style_border_color(card, lv_color_hex(COL_BORDER), LV_PART_MAIN);
+    lv_obj_set_style_pad_all(card, 20, LV_PART_MAIN);
+    lv_obj_clear_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *t = lv_label_create(card);
+    lv_label_set_text(t, "Jot Token Required");
+    lv_obj_set_style_text_font(t, &lv_font_montserrat_22, LV_PART_MAIN);
+    lv_obj_set_style_text_color(t, lv_color_hex(COL_TEXT), LV_PART_MAIN);
+    lv_obj_align(t, LV_ALIGN_TOP_MID, 0, 2);
+
+    lv_obj_t *desc = lv_label_create(card);
+    lv_label_set_text(desc, "Place jot_token.txt on microSD\nor enter your brad token below.");
+    lv_obj_set_width(desc, 412);
+    lv_obj_set_style_text_align(desc, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
+    lv_obj_set_style_text_font(desc, &lv_font_montserrat_16, LV_PART_MAIN);
+    lv_obj_set_style_text_color(desc, lv_color_hex(COL_MUTED), LV_PART_MAIN);
+    lv_obj_align(desc, LV_ALIGN_TOP_MID, 0, 44);
+
+    lv_obj_t *sd_btn = make_btn(
+        card, 416, 54, COL_CYAN, 0, LV_SYMBOL_SD_CARD "  Import from SD",
+        0x06101B, &lv_font_montserrat_18, import_sd_cb, this);
+    lv_obj_align(sd_btn, LV_ALIGN_TOP_MID, 0, 110);
+
+    lv_obj_t *kb_btn = make_btn(
+        card, 416, 54, COL_BTN, COL_BORDER, LV_SYMBOL_EDIT "  Enter Token on Screen",
+        COL_TEXT, &lv_font_montserrat_18, open_token_kb_cb, this);
+    lv_obj_align(kb_btn, LV_ALIGN_TOP_MID, 0, 178);
+
+    jot_net_status_t net = {};
+    jot_ts_get_net_status(&net);
+    if (net.ts_state != JOT_TS_CONNECTED) {
+        lv_obj_t *ts_btn = make_btn(
+            card, 416, 48, COL_CARD_ALT, 0x3A4D6B, "Enable Tailscale VPN",
+            COL_CYAN, &lv_font_montserrat_16, enable_ts_cb, this);
+        lv_obj_align(ts_btn, LV_ALIGN_TOP_MID, 0, 246);
+    }
+}
+
+void Jot::buildIdleView(lv_obj_t *parent)
+{
+    jot_net_status_t net = {};
+    jot_ts_get_net_status(&net);
+
+    lv_obj_t *prompt = lv_label_create(parent);
+    if (net.wifi_connected && net.ts_state == JOT_TS_CONNECTING) {
+        lv_label_set_text(prompt, "Tailscale waking up - ready to record");
+        lv_obj_set_style_text_color(prompt, lv_color_hex(COL_AMBER), LV_PART_MAIN);
+    } else {
+        lv_label_set_text(prompt, "Tap to record a Jot");
+        lv_obj_set_style_text_color(prompt, lv_color_hex(COL_MUTED), LV_PART_MAIN);
+    }
+    lv_obj_set_style_text_font(prompt, &lv_font_montserrat_18, LV_PART_MAIN);
+    lv_obj_align(prompt, LV_ALIGN_TOP_MID, 0, 18);
+
+    _timer_label = lv_label_create(parent);
+    lv_label_set_text(_timer_label, "00:00.0");
+    lv_obj_set_style_text_font(_timer_label, &lv_font_montserrat_44, LV_PART_MAIN);
+    lv_obj_set_style_text_color(_timer_label, lv_color_hex(COL_TEXT), LV_PART_MAIN);
+    lv_obj_align(_timer_label, LV_ALIGN_TOP_MID, 0, 52);
+
+    /* Waveform box */
+    lv_obj_t *wave_box = lv_obj_create(parent);
+    lv_obj_remove_style_all(wave_box);
+    lv_obj_set_size(wave_box, 432, 96);
+    lv_obj_set_pos(wave_box, 24, 114);
+    lv_obj_set_style_radius(wave_box, 14, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(wave_box, lv_color_hex(COL_SURFACE), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(wave_box, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_border_width(wave_box, 1, LV_PART_MAIN);
+    lv_obj_set_style_border_color(wave_box, lv_color_hex(0x1E2837), LV_PART_MAIN);
+    lv_obj_set_flex_flow(wave_box, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(wave_box, LV_FLEX_ALIGN_SPACE_EVENLY, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_hor(wave_box, 12, LV_PART_MAIN);
+    lv_obj_clear_flag(wave_box, LV_OBJ_FLAG_SCROLLABLE);
+
+    for (size_t i = 0; i < WAVE_BAR_COUNT; ++i) {
+        lv_obj_t *bar = lv_obj_create(wave_box);
+        lv_obj_remove_style_all(bar);
+        lv_obj_set_size(bar, 7, 8);
+        lv_obj_set_style_radius(bar, 4, LV_PART_MAIN);
+        lv_obj_set_style_bg_color(bar, lv_color_hex(0x2D3C52), LV_PART_MAIN);
+        lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, LV_PART_MAIN);
+        _wave_bars[i] = bar;
+    }
+
+    /* Circular record button (112x112 ring, 70x70 red dot) */
+    lv_obj_t *rec_btn = lv_button_create(parent);
+    lv_obj_set_size(rec_btn, 112, 112);
+    lv_obj_align(rec_btn, LV_ALIGN_TOP_MID, 0, 232);
+    lv_obj_set_style_radius(rec_btn, LV_RADIUS_CIRCLE, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(rec_btn, lv_color_hex(0x2B141A), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(rec_btn, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_border_width(rec_btn, 4, LV_PART_MAIN);
+    lv_obj_set_style_border_color(rec_btn, lv_color_hex(COL_RED), LV_PART_MAIN);
+    lv_obj_set_style_shadow_width(rec_btn, 0, LV_PART_MAIN);
+    lv_obj_add_event_cb(rec_btn, record_btn_cb, LV_EVENT_CLICKED, this);
+
+    lv_obj_t *dot = lv_obj_create(rec_btn);
+    lv_obj_remove_style_all(dot);
+    lv_obj_set_size(dot, 70, 70);
+    lv_obj_set_style_radius(dot, LV_RADIUS_CIRCLE, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(dot, lv_color_hex(COL_RED), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(dot, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_clear_flag(dot, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_center(dot);
+
+    lv_obj_t *hint = lv_label_create(parent);
+    lv_label_set_text(hint, "16 kHz mono  -  max 01:30");
+    lv_obj_set_style_text_font(hint, &lv_font_montserrat_14, LV_PART_MAIN);
+    lv_obj_set_style_text_color(hint, lv_color_hex(COL_DIM), LV_PART_MAIN);
+    lv_obj_align(hint, LV_ALIGN_TOP_MID, 0, 358);
+}
+
+void Jot::buildRecordingView(lv_obj_t *parent)
+{
+    memset(_wave_history, 0, sizeof(_wave_history));
+
+    lv_obj_t *prompt = lv_label_create(parent);
+    lv_label_set_text(prompt, "Listening...");
+    lv_obj_set_style_text_font(prompt, &lv_font_montserrat_20, LV_PART_MAIN);
+    lv_obj_set_style_text_color(prompt, lv_color_hex(COL_RED), LV_PART_MAIN);
+    lv_obj_align(prompt, LV_ALIGN_TOP_MID, 0, 16);
+
+    _timer_label = lv_label_create(parent);
+    lv_label_set_text(_timer_label, "00:00.0");
+    lv_obj_set_style_text_font(_timer_label, &lv_font_montserrat_44, LV_PART_MAIN);
+    lv_obj_set_style_text_color(_timer_label, lv_color_hex(COL_TEXT), LV_PART_MAIN);
+    lv_obj_align(_timer_label, LV_ALIGN_TOP_MID, 0, 50);
+
+    lv_obj_t *wave_box = lv_obj_create(parent);
+    lv_obj_remove_style_all(wave_box);
+    lv_obj_set_size(wave_box, 432, 96);
+    lv_obj_set_pos(wave_box, 24, 114);
+    lv_obj_set_style_radius(wave_box, 14, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(wave_box, lv_color_hex(COL_SURFACE), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(wave_box, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_border_width(wave_box, 1, LV_PART_MAIN);
+    lv_obj_set_style_border_color(wave_box, lv_color_hex(0x3D1F28), LV_PART_MAIN);
+    lv_obj_set_flex_flow(wave_box, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(wave_box, LV_FLEX_ALIGN_SPACE_EVENLY, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_hor(wave_box, 12, LV_PART_MAIN);
+    lv_obj_clear_flag(wave_box, LV_OBJ_FLAG_SCROLLABLE);
+
+    for (size_t i = 0; i < WAVE_BAR_COUNT; ++i) {
+        lv_obj_t *bar = lv_obj_create(wave_box);
+        lv_obj_remove_style_all(bar);
+        lv_obj_set_size(bar, 7, 10);
+        lv_obj_set_style_radius(bar, 4, LV_PART_MAIN);
+        lv_obj_set_style_bg_color(bar, lv_color_hex(COL_CYAN), LV_PART_MAIN);
+        lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, LV_PART_MAIN);
+        _wave_bars[i] = bar;
+    }
+
+    lv_obj_t *cancel_btn = make_btn(
+        parent, 104, 48, COL_BTN, COL_BORDER, "Cancel",
+        COL_TEXT, &lv_font_montserrat_16, cancel_rec_cb, this);
+    lv_obj_set_pos(cancel_btn, 24, 264);
+
+    lv_obj_t *stop_btn = lv_button_create(parent);
+    lv_obj_set_size(stop_btn, 112, 112);
+    lv_obj_align(stop_btn, LV_ALIGN_TOP_MID, 0, 232);
+    lv_obj_set_style_radius(stop_btn, LV_RADIUS_CIRCLE, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(stop_btn, lv_color_hex(0x2B141A), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(stop_btn, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_border_width(stop_btn, 4, LV_PART_MAIN);
+    lv_obj_set_style_border_color(stop_btn, lv_color_hex(COL_RED), LV_PART_MAIN);
+    lv_obj_set_style_shadow_width(stop_btn, 0, LV_PART_MAIN);
+    lv_obj_add_event_cb(stop_btn, stop_btn_cb, LV_EVENT_CLICKED, this);
+
+    lv_obj_t *sq = lv_obj_create(stop_btn);
+    lv_obj_remove_style_all(sq);
+    lv_obj_set_size(sq, 46, 46);
+    lv_obj_set_style_radius(sq, 10, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(sq, lv_color_hex(COL_RED), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(sq, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_clear_flag(sq, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_center(sq);
+
+    lv_obj_t *hint = lv_label_create(parent);
+    lv_label_set_text(hint, "Tap stop to transcribe  -  max 01:30");
+    lv_obj_set_style_text_font(hint, &lv_font_montserrat_14, LV_PART_MAIN);
+    lv_obj_set_style_text_color(hint, lv_color_hex(COL_DIM), LV_PART_MAIN);
+    lv_obj_align(hint, LV_ALIGN_TOP_MID, 0, 358);
+}
+
+void Jot::buildProgressView(lv_obj_t *parent, bool is_transcribing, const jot_snapshot_t &snap)
+{
+    if (!is_transcribing && snap.transcript[0]) {
+        lv_obj_t *preview = lv_label_create(parent);
+        lv_label_set_text(preview, snap.transcript);
+        lv_obj_set_width(preview, 432);
+        lv_obj_set_height(preview, 54);
+        lv_label_set_long_mode(preview, LV_LABEL_LONG_MODE_DOTS);
+        lv_obj_set_style_text_align(preview, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
+        lv_obj_set_style_text_font(preview, text_font_20(), LV_PART_MAIN);
+        lv_obj_set_style_text_color(preview, lv_color_hex(COL_MUTED), LV_PART_MAIN);
+        lv_obj_align(preview, LV_ALIGN_TOP_MID, 0, 22);
+    }
+
+    lv_obj_t *spin = lv_spinner_create(parent);
+    lv_obj_set_size(spin, 60, 60);
+    lv_obj_align(spin, LV_ALIGN_TOP_MID, 0, is_transcribing ? 90 : 108);
+    lv_obj_set_style_arc_width(spin, 5, LV_PART_MAIN);
+    lv_obj_set_style_arc_width(spin, 5, LV_PART_INDICATOR);
+    lv_obj_set_style_arc_color(spin, lv_color_hex(0x263144), LV_PART_MAIN);
+    lv_obj_set_style_arc_color(spin, lv_color_hex(COL_CYAN), LV_PART_INDICATOR);
+
+    _stage_label = lv_label_create(parent);
+    lv_label_set_text(_stage_label, is_transcribing ? "Connecting to Tailnet..." : "Sending to Jot...");
+    lv_obj_set_width(_stage_label, 432);
+    lv_obj_set_style_text_align(_stage_label, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
+    lv_obj_set_style_text_font(_stage_label, &lv_font_montserrat_22, LV_PART_MAIN);
+    lv_obj_set_style_text_color(_stage_label, lv_color_hex(COL_TEXT), LV_PART_MAIN);
+    lv_obj_align(_stage_label, LV_ALIGN_TOP_MID, 0, is_transcribing ? 174 : 192);
+
+    if (is_transcribing) {
+        _progress_bar = lv_bar_create(parent);
+        lv_obj_set_size(_progress_bar, 280, 8);
+        lv_obj_align(_progress_bar, LV_ALIGN_TOP_MID, 0, 218);
+        lv_bar_set_range(_progress_bar, 0, 100);
+        lv_bar_set_value(_progress_bar, 0, LV_ANIM_OFF);
+        lv_obj_set_style_radius(_progress_bar, LV_RADIUS_CIRCLE, LV_PART_MAIN);
+        lv_obj_set_style_radius(_progress_bar, LV_RADIUS_CIRCLE, LV_PART_INDICATOR);
+        lv_obj_set_style_bg_color(_progress_bar, lv_color_hex(0x222D3D), LV_PART_MAIN);
+        lv_obj_set_style_bg_color(_progress_bar, lv_color_hex(COL_CYAN), LV_PART_INDICATOR);
+
+        lv_obj_t *cancel = make_btn(
+            parent, 168, 48, COL_BTN, COL_BORDER, "Cancel",
+            COL_TEXT, &lv_font_montserrat_18, cancel_op_cb, this);
+        lv_obj_align(cancel, LV_ALIGN_TOP_MID, 0, 290);
+    }
+
+    _stage_elapsed_label = lv_label_create(parent);
+    lv_label_set_text(_stage_elapsed_label, "");
+    lv_obj_set_style_text_font(_stage_elapsed_label, &lv_font_montserrat_14, LV_PART_MAIN);
+    lv_obj_set_style_text_color(
+        _stage_elapsed_label, lv_color_hex(COL_DIM), LV_PART_MAIN);
+    lv_obj_align(_stage_elapsed_label, LV_ALIGN_TOP_MID, 0, is_transcribing ? 240 : 236);
+}
+
+void Jot::buildErrorView(lv_obj_t *parent, bool is_transcribe, const jot_snapshot_t &snap)
+{
+    lv_obj_t *card = lv_obj_create(parent);
+    lv_obj_remove_style_all(card);
+    lv_obj_set_size(card, 456, 304);
+    lv_obj_set_pos(card, 12, 48);
+    lv_obj_set_style_radius(card, 18, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(card, lv_color_hex(COL_CARD), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(card, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_border_width(card, 1, LV_PART_MAIN);
+    lv_obj_set_style_border_color(card, lv_color_hex(0x4E2830), LV_PART_MAIN);
+    lv_obj_set_style_pad_all(card, 20, LV_PART_MAIN);
+    lv_obj_clear_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *hdr = lv_label_create(card);
+    lv_label_set_text(hdr, is_transcribe ? "Transcription Failed" : "Could Not Send Jot");
+    lv_obj_set_style_text_font(hdr, &lv_font_montserrat_22, LV_PART_MAIN);
+    lv_obj_set_style_text_color(hdr, lv_color_hex(COL_ERR), LV_PART_MAIN);
+    lv_obj_align(hdr, LV_ALIGN_TOP_MID, 0, 4);
+
+    lv_obj_t *msg = lv_label_create(card);
+    lv_label_set_text(msg, snap.error_msg[0] ? snap.error_msg : "Network error");
+    lv_obj_set_width(msg, 408);
+    lv_obj_set_style_text_align(msg, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
+    lv_obj_set_style_text_font(msg, &lv_font_montserrat_18, LV_PART_MAIN);
+    lv_obj_set_style_text_color(msg, lv_color_hex(COL_TEXT), LV_PART_MAIN);
+    lv_obj_align(msg, LV_ALIGN_TOP_MID, 0, 56);
+
+    lv_obj_t *retry_btn = make_btn(
+        card, 412, 54, COL_CYAN, 0,
+        is_transcribe ? LV_SYMBOL_REFRESH "  Retry Upload" : LV_SYMBOL_REFRESH "  Retry Send",
+        0x06101B, &lv_font_montserrat_18,
+        is_transcribe ? retry_transcribe_cb : send_capture_cb, this);
+    lv_obj_align(retry_btn, LV_ALIGN_TOP_MID, 0, 146);
+
+    if (snap.error_is_auth) {
+        lv_obj_t *left = make_btn(
+            card, 200, 50, COL_BTN, COL_BORDER, "Jot Settings",
+            COL_TEXT, &lv_font_montserrat_16, gear_btn_cb, this);
+        lv_obj_set_pos(left, 2, 214);
+        lv_obj_t *right = make_btn(
+            card, 200, 50, COL_BTN, COL_BORDER,
+            is_transcribe ? "Re-record" : "Back to Text",
+            COL_TEXT, &lv_font_montserrat_16,
+            is_transcribe ? discard_idle_cb : back_review_cb, this);
+        lv_obj_set_pos(right, 214, 214);
+    } else if (snap.error_is_wifi) {
+        lv_obj_t *left = make_btn(
+            card, 200, 50, COL_BTN, COL_BORDER, "WLAN Settings",
+            COL_CYAN, &lv_font_montserrat_16, open_wlan_cb, this);
+        lv_obj_set_pos(left, 2, 214);
+        lv_obj_t *right = make_btn(
+            card, 200, 50, COL_BTN, COL_BORDER, "Re-record",
+            COL_TEXT, &lv_font_montserrat_16, discard_idle_cb, this);
+        lv_obj_set_pos(right, 214, 214);
+    } else {
+        lv_obj_t *alt = make_btn(
+            card, 412, 50, COL_BTN, COL_BORDER,
+            is_transcribe ? "Re-record" : "Back to Text",
+            COL_TEXT, &lv_font_montserrat_18,
+            is_transcribe ? discard_idle_cb : back_review_cb, this);
+        lv_obj_align(alt, LV_ALIGN_TOP_MID, 0, 214);
+    }
+}
+
+void Jot::buildReviewView(lv_obj_t *parent, const jot_snapshot_t &snap)
+{
+    lv_obj_t *cap = lv_label_create(parent);
+    lv_label_set_text(cap, "Dictation");
+    lv_obj_set_style_text_font(cap, &lv_font_montserrat_16, LV_PART_MAIN);
+    lv_obj_set_style_text_color(cap, lv_color_hex(COL_MUTED), LV_PART_MAIN);
+    lv_obj_set_pos(cap, 16, 14);
+
+    lv_obj_t *edit_btn = make_btn(
+        parent, 78, 32, COL_CARD_ALT, COL_BORDER, "Edit",
+        COL_CYAN, &lv_font_montserrat_14, edit_transcript_cb, this);
+    lv_obj_set_pos(edit_btn, 390, 8);
+
+    lv_obj_t *card = lv_obj_create(parent);
+    lv_obj_remove_style_all(card);
+    lv_obj_set_size(card, 456, 274);
+    lv_obj_set_pos(card, 12, 48);
+    lv_obj_set_style_radius(card, 16, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(card, lv_color_hex(COL_CARD), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(card, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_border_width(card, 1, LV_PART_MAIN);
+    lv_obj_set_style_border_color(card, lv_color_hex(COL_BORDER), LV_PART_MAIN);
+    lv_obj_set_style_pad_all(card, 16, LV_PART_MAIN);
+    lv_obj_set_scroll_dir(card, LV_DIR_VER);
+
+    lv_obj_t *txt = lv_label_create(card);
+    lv_label_set_text(txt, snap.transcript);
+    lv_obj_set_width(txt, 420);
+    lv_label_set_long_mode(txt, LV_LABEL_LONG_MODE_WRAP);
+    lv_obj_set_style_text_font(txt, text_font_20(), LV_PART_MAIN);
+    lv_obj_set_style_text_color(txt, lv_color_hex(COL_TEXT), LV_PART_MAIN);
+    lv_obj_set_style_text_line_space(txt, 4, LV_PART_MAIN);
+
+    lv_obj_t *discard = make_btn(
+        parent, 140, 56, COL_BTN, COL_BORDER, "Re-record",
+        COL_TEXT, &lv_font_montserrat_18, discard_idle_cb, this);
+    lv_obj_set_pos(discard, 12, 336);
+
+    lv_obj_t *send = make_btn(
+        parent, 304, 56, COL_CYAN, 0, LV_SYMBOL_OK "  Send",
+        0x06101B, &lv_font_montserrat_22, send_capture_cb, this);
+    lv_obj_set_pos(send, 164, 336);
+}
+
+void Jot::buildRoutedView(lv_obj_t *parent, const jot_snapshot_t &snap)
+{
+    const bool has_outcomes = (snap.note.outcome_count > 0 && !snap.note.kept_as_note);
+
+    /* Summary header strip */
+    lv_obj_t *pill = lv_obj_create(parent);
+    lv_obj_remove_style_all(pill);
+    lv_obj_set_height(pill, 32);
+    lv_obj_set_width(pill, LV_SIZE_CONTENT);
+    lv_obj_set_pos(pill, 12, 10);
+    lv_obj_set_style_radius(pill, 16, LV_PART_MAIN);
+    lv_obj_set_style_pad_hor(pill, 14, LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(pill, LV_OPA_COVER, LV_PART_MAIN);
+
+    char hdr_buf[64];
+    uint32_t pill_bg = 0x163125;
+    uint32_t pill_fg = COL_GREEN;
+    if (snap.note.kept_as_note) {
+        strlcpy(hdr_buf, "Kept as Note", sizeof(hdr_buf));
+        pill_bg = 0x16293B;
+        pill_fg = COL_CYAN;
+    } else if (snap.note.still_classifying) {
+        strlcpy(hdr_buf, "Captured - routing still running", sizeof(hdr_buf));
+        pill_bg = 0x342815;
+        pill_fg = COL_AMBER;
+    } else if (snap.note.routing_failed) {
+        strlcpy(hdr_buf, "Routing failed - saved as note", sizeof(hdr_buf));
+        pill_bg = 0x342815;
+        pill_fg = COL_AMBER;
+    } else if (snap.note.outcome_count == 0) {
+        strlcpy(hdr_buf, "Kept as Note", sizeof(hdr_buf));
+        pill_bg = 0x16293B;
+        pill_fg = COL_CYAN;
+    } else {
+        snprintf(hdr_buf, sizeof(hdr_buf), "Routed (%u%s)",
+                 static_cast<unsigned>(snap.note.outcome_count),
+                 snap.note.extra_outcome_count ? "+" : "");
+    }
+    lv_obj_set_style_bg_color(pill, lv_color_hex(pill_bg), LV_PART_MAIN);
+    lv_obj_t *pill_lbl = lv_label_create(pill);
+    lv_label_set_text(pill_lbl, hdr_buf);
+    lv_obj_set_style_text_font(pill_lbl, &lv_font_montserrat_14, LV_PART_MAIN);
+    lv_obj_set_style_text_color(pill_lbl, lv_color_hex(pill_fg), LV_PART_MAIN);
+    lv_obj_center(pill_lbl);
+
+    if (snap.note.still_classifying) {
+        lv_obj_t *ref_btn = make_btn(
+            parent, 92, 32, COL_CARD_ALT, COL_BORDER,
+            snap.refresh_pending ? "..." : "Refresh",
+            COL_CYAN, &lv_font_montserrat_14, refresh_note_cb, this);
+        lv_obj_set_pos(ref_btn, 376, 10);
+    }
+
+    /* Scrollable outcomes list */
+    lv_obj_t *list = lv_obj_create(parent);
+    lv_obj_remove_style_all(list);
+    lv_obj_set_size(list, 456, 276);
+    lv_obj_set_pos(list, 12, 48);
+    lv_obj_set_flex_flow(list, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(list, 8, LV_PART_MAIN);
+    lv_obj_set_scroll_dir(list, LV_DIR_VER);
+
+    if (!has_outcomes) {
+        lv_obj_t *card = lv_obj_create(list);
+        lv_obj_remove_style_all(card);
+        lv_obj_set_width(card, 456);
+        lv_obj_set_height(card, LV_SIZE_CONTENT);
+        lv_obj_set_style_radius(card, 14, LV_PART_MAIN);
+        lv_obj_set_style_bg_color(card, lv_color_hex(COL_CARD), LV_PART_MAIN);
+        lv_obj_set_style_bg_opa(card, LV_OPA_COVER, LV_PART_MAIN);
+        lv_obj_set_style_border_width(card, 1, LV_PART_MAIN);
+        lv_obj_set_style_border_color(card, lv_color_hex(COL_BORDER), LV_PART_MAIN);
+        lv_obj_set_style_pad_all(card, 16, LV_PART_MAIN);
+        lv_obj_set_flex_flow(card, LV_FLEX_FLOW_COLUMN);
+        lv_obj_set_style_pad_row(card, 8, LV_PART_MAIN);
+
+        lv_obj_t *st = lv_label_create(card);
+        lv_label_set_text(st, "Saved in Notes");
+        lv_obj_set_style_text_font(st, &lv_font_montserrat_16, LV_PART_MAIN);
+        lv_obj_set_style_text_color(st, lv_color_hex(COL_CYAN), LV_PART_MAIN);
+
+        lv_obj_t *txt = lv_label_create(card);
+        lv_label_set_text(txt, snap.transcript);
+        lv_obj_set_width(txt, 420);
+        lv_label_set_long_mode(txt, LV_LABEL_LONG_MODE_WRAP);
+        lv_obj_set_style_text_font(txt, text_font_20(), LV_PART_MAIN);
+        lv_obj_set_style_text_color(txt, lv_color_hex(0xA8B1B8), LV_PART_MAIN);
+    } else {
+        for (uint8_t i = 0; i < snap.note.outcome_count; ++i) {
+            const jot_outcome_t &oc = snap.note.outcomes[i];
+            lv_obj_t *card = lv_obj_create(list);
+            lv_obj_remove_style_all(card);
+            lv_obj_set_size(card, 456, 86);
+            lv_obj_set_style_radius(card, 14, LV_PART_MAIN);
+            lv_obj_set_style_bg_color(card, lv_color_hex(COL_CARD), LV_PART_MAIN);
+            lv_obj_set_style_bg_opa(card, LV_OPA_COVER, LV_PART_MAIN);
+            lv_obj_set_style_border_width(card, 1, LV_PART_MAIN);
+            lv_obj_set_style_border_color(card, lv_color_hex(COL_BORDER), LV_PART_MAIN);
+            lv_obj_clear_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+
+            const char *type_lbl = "ITEM";
+            uint32_t type_col = COL_CYAN;
+            char sub[96] = {};
+            if (strcmp(oc.target_type, "task") == 0) {
+                type_lbl = "TASK";
+                type_col = COL_CYAN;
+                if (oc.for_name[0]) {
+                    snprintf(sub, sizeof(sub), " - For %s", oc.for_name);
+                }
+            } else if (strcmp(oc.target_type, "list_entry") == 0) {
+                type_lbl = "LIST";
+                type_col = COL_GREEN;
+                if (oc.list_name[0]) {
+                    snprintf(sub, sizeof(sub), " - %s", oc.list_name);
+                }
+            } else if (strcmp(oc.target_type, "event") == 0) {
+                type_lbl = "EVENT";
+                type_col = COL_AMBER;
+                if (oc.for_name[0]) {
+                    snprintf(sub, sizeof(sub), " - For %s", oc.for_name);
+                }
+            }
+
+            char meta[128];
+            snprintf(meta, sizeof(meta), "%s%s", type_lbl, sub);
+            lv_obj_t *meta_lbl = lv_label_create(card);
+            lv_label_set_text(meta_lbl, meta);
+            lv_obj_set_width(meta_lbl, 330);
+            lv_label_set_long_mode(meta_lbl, LV_LABEL_LONG_MODE_DOTS);
+            lv_obj_set_style_text_font(meta_lbl, &lv_font_montserrat_14, LV_PART_MAIN);
+            lv_obj_set_style_text_color(
+                meta_lbl, lv_color_hex(oc.undone ? COL_DIM : type_col), LV_PART_MAIN);
+            lv_obj_set_pos(meta_lbl, 14, 10);
+
+            lv_obj_t *title_lbl = lv_label_create(card);
+            lv_label_set_text(title_lbl, oc.title[0] ? oc.title : "(untitled)");
+            lv_obj_set_size(title_lbl, 330, 50);
+            lv_label_set_long_mode(title_lbl, LV_LABEL_LONG_MODE_DOTS);
+            lv_obj_set_style_text_font(title_lbl, text_font_20(), LV_PART_MAIN);
+            lv_obj_set_style_text_color(
+                title_lbl, lv_color_hex(oc.undone ? COL_DIM : COL_TEXT), LV_PART_MAIN);
+            lv_obj_set_pos(title_lbl, 14, 30);
+
+            const char *btn_txt = oc.undone ? "Undone" : (oc.undo_pending ? "..." : "Undo");
+            lv_obj_t *ubtn = make_btn(
+                card, 92, 42,
+                oc.undone ? 0x1A212D : COL_UNDO_BG,
+                oc.undone ? 0x263144 : COL_UNDO_FG,
+                btn_txt,
+                oc.undone ? COL_DIM : COL_UNDO_FG,
+                &lv_font_montserrat_16,
+                undo_outcome_cb,
+                reinterpret_cast<void *>(static_cast<uintptr_t>(i)));
+            lv_obj_set_pos(ubtn, 352, 22);
+            lv_obj_set_ext_click_area(ubtn, 6);
+            if (oc.undone || oc.undo_pending) {
+                lv_obj_add_state(ubtn, LV_STATE_DISABLED);
+            }
+        }
+
+        if (snap.note.extra_outcome_count > 0) {
+            lv_obj_t *more = lv_label_create(list);
+            char mbuf[32];
+            snprintf(mbuf, sizeof(mbuf), "+%u more",
+                     static_cast<unsigned>(snap.note.extra_outcome_count));
+            lv_label_set_text(more, mbuf);
+            lv_obj_set_style_text_font(more, &lv_font_montserrat_14, LV_PART_MAIN);
+            lv_obj_set_style_text_color(more, lv_color_hex(COL_MUTED), LV_PART_MAIN);
+        }
+    }
+
+    /* Bottom action row */
+    if (has_outcomes) {
+        lv_obj_t *keep = make_btn(
+            parent, 196, 56, COL_CARD_ALT, 0x3A4D6B,
+            snap.keep_note_pending ? "..." : "Keep as Note",
+            COL_TEXT, &lv_font_montserrat_18, keep_note_cb, this);
+        lv_obj_set_pos(keep, 12, 336);
+        if (snap.keep_note_pending) {
+            lv_obj_add_state(keep, LV_STATE_DISABLED);
+        }
+
+        lv_obj_t *next = make_btn(
+            parent, 248, 56, COL_CYAN, 0, "New Jot",
+            0x06101B, &lv_font_montserrat_20, discard_idle_cb, this);
+        lv_obj_set_pos(next, 220, 336);
+    } else {
+        lv_obj_t *next = make_btn(
+            parent, 456, 56, COL_CYAN, 0, "New Jot",
+            0x06101B, &lv_font_montserrat_20, discard_idle_cb, this);
+        lv_obj_set_pos(next, 12, 336);
+    }
+}
+
+void Jot::updateLiveWidgets(const jot_snapshot_t &snap)
+{
+    const uint32_t now = lv_tick_get();
+
+    if (snap.state == JOT_STATE_RECORDING) {
+        if (_timer_label != nullptr) {
+            char buf[24];
+            format_elapsed(snap.elapsed_ms, buf, sizeof(buf));
+            lv_label_set_text(_timer_label, buf);
+        }
+        if (now - _last_wave_tick >= 50) {
+            _last_wave_tick = now;
+            memmove(_wave_history, _wave_history + 1, WAVE_BAR_COUNT - 1);
+            _wave_history[WAVE_BAR_COUNT - 1] = snap.audio_level;
+            for (size_t i = 0; i < WAVE_BAR_COUNT; ++i) {
+                if (_wave_bars[i] != nullptr) {
+                    const int h = 8 + (static_cast<int>(_wave_history[i]) * 68) / 100;
+                    lv_obj_set_height(_wave_bars[i], h);
+                }
+            }
+        }
+    } else if (snap.state == JOT_STATE_TRANSCRIBING || snap.state == JOT_STATE_SENDING_ROUTING) {
+        if (_stage_label != nullptr) {
+            char buf[64];
+            switch (snap.progress_stage) {
+            case JOT_PROGRESS_CONNECTING:
+                strlcpy(buf, "Connecting to Tailnet...", sizeof(buf));
+                break;
+            case JOT_PROGRESS_UPLOADING:
+                snprintf(buf, sizeof(buf), "Uploading (%u%%)...",
+                         static_cast<unsigned>(snap.progress_pct));
+                break;
+            case JOT_PROGRESS_TRANSCRIBING:
+                strlcpy(buf, "Transcribing...", sizeof(buf));
+                break;
+            case JOT_PROGRESS_SENDING:
+                strlcpy(buf, "Sending to Jot...", sizeof(buf));
+                break;
+            case JOT_PROGRESS_ROUTING:
+                strlcpy(buf, "Routing note...", sizeof(buf));
+                break;
+            }
+            lv_label_set_text(_stage_label, buf);
+        }
+        if (_progress_bar != nullptr) {
+            lv_bar_set_value(
+                _progress_bar,
+                snap.progress_stage == JOT_PROGRESS_TRANSCRIBING ? 100 : snap.progress_pct,
+                LV_ANIM_OFF);
+        }
+    }
+}
+
+void Jot::showConfigSheet(void)
+{
+    if (_cfg_overlay != nullptr || _root == nullptr) {
+        return;
+    }
+    _clear_armed = false;
+
+    _cfg_overlay = lv_obj_create(_root);
+    lv_obj_remove_style_all(_cfg_overlay);
+    lv_obj_set_size(_cfg_overlay, 480, 480);
+    lv_obj_set_style_bg_color(_cfg_overlay, lv_color_hex(0x04070B), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(_cfg_overlay, LV_OPA_90, LV_PART_MAIN);
+    lv_obj_add_flag(_cfg_overlay, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_clear_flag(_cfg_overlay, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *sheet = lv_obj_create(_cfg_overlay);
+    lv_obj_remove_style_all(sheet);
+    lv_obj_set_size(sheet, 456, 412);
+    lv_obj_set_pos(sheet, 12, 34);
+    lv_obj_set_style_radius(sheet, 18, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(sheet, lv_color_hex(COL_CARD), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(sheet, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_border_width(sheet, 1, LV_PART_MAIN);
+    lv_obj_set_style_border_color(sheet, lv_color_hex(COL_BORDER), LV_PART_MAIN);
+    lv_obj_clear_flag(sheet, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *t = lv_label_create(sheet);
+    lv_label_set_text(t, "Jot Settings");
+    lv_obj_set_style_text_font(t, &lv_font_montserrat_22, LV_PART_MAIN);
+    lv_obj_set_style_text_color(t, lv_color_hex(COL_TEXT), LV_PART_MAIN);
+    lv_obj_set_pos(t, 18, 16);
+
+    lv_obj_t *close_btn = make_btn(
+        sheet, 44, 38, COL_BTN, COL_BORDER, LV_SYMBOL_CLOSE,
+        COL_TEXT, &lv_font_montserrat_16, cfg_close_cb, this);
+    lv_obj_set_pos(close_btn, 396, 10);
+
+    /* Tailscale toggle row */
+    lv_obj_t *ts_row = lv_obj_create(sheet);
+    lv_obj_remove_style_all(ts_row);
+    lv_obj_set_size(ts_row, 424, 58);
+    lv_obj_set_pos(ts_row, 16, 64);
+    lv_obj_set_style_radius(ts_row, 12, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(ts_row, lv_color_hex(COL_SURFACE), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(ts_row, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_pad_hor(ts_row, 14, LV_PART_MAIN);
+    lv_obj_t *ts_name = lv_label_create(ts_row);
+    lv_label_set_text(ts_name, "Tailscale VPN");
+    lv_obj_set_style_text_font(ts_name, &lv_font_montserrat_16, LV_PART_MAIN);
+    lv_obj_set_style_text_color(ts_name, lv_color_hex(COL_TEXT), LV_PART_MAIN);
+    lv_obj_set_pos(ts_name, 0, 8);
+    _cfg_ts_val = lv_label_create(ts_row);
+    lv_label_set_text(_cfg_ts_val, "Off");
+    lv_obj_set_style_text_font(_cfg_ts_val, &lv_font_montserrat_14, LV_PART_MAIN);
+    lv_obj_set_style_text_color(_cfg_ts_val, lv_color_hex(COL_MUTED), LV_PART_MAIN);
+    lv_obj_set_pos(_cfg_ts_val, 0, 32);
+    _cfg_ts_switch = lv_switch_create(ts_row);
+    lv_obj_align(_cfg_ts_switch, LV_ALIGN_RIGHT_MID, 0, 0);
+    lv_obj_add_event_cb(_cfg_ts_switch, cfg_ts_switch_cb, LV_EVENT_VALUE_CHANGED, this);
+
+    /* Token row */
+    lv_obj_t *tok_btn = lv_button_create(sheet);
+    lv_obj_set_size(tok_btn, 424, 58);
+    lv_obj_set_pos(tok_btn, 16, 132);
+    lv_obj_set_style_radius(tok_btn, 12, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(tok_btn, lv_color_hex(COL_SURFACE), LV_PART_MAIN);
+    lv_obj_set_style_border_width(tok_btn, 1, LV_PART_MAIN);
+    lv_obj_set_style_border_color(tok_btn, lv_color_hex(COL_BORDER), LV_PART_MAIN);
+    lv_obj_set_style_shadow_width(tok_btn, 0, LV_PART_MAIN);
+    lv_obj_add_event_cb(tok_btn, open_token_kb_cb, LV_EVENT_CLICKED, this);
+    lv_obj_t *tok_n = lv_label_create(tok_btn);
+    lv_label_set_text(tok_n, "API Token (tap to edit)");
+    lv_obj_set_style_text_font(tok_n, &lv_font_montserrat_16, LV_PART_MAIN);
+    lv_obj_set_style_text_color(tok_n, lv_color_hex(COL_TEXT), LV_PART_MAIN);
+    lv_obj_set_pos(tok_n, 4, 2);
+    _cfg_token_val = lv_label_create(tok_btn);
+    lv_label_set_text(_cfg_token_val, "Not set");
+    lv_obj_set_style_text_font(_cfg_token_val, &lv_font_montserrat_14, LV_PART_MAIN);
+    lv_obj_set_style_text_color(_cfg_token_val, lv_color_hex(COL_CYAN), LV_PART_MAIN);
+    lv_obj_set_pos(_cfg_token_val, 4, 26);
+
+    /* Server row */
+    lv_obj_t *srv_btn = lv_button_create(sheet);
+    lv_obj_set_size(srv_btn, 424, 58);
+    lv_obj_set_pos(srv_btn, 16, 200);
+    lv_obj_set_style_radius(srv_btn, 12, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(srv_btn, lv_color_hex(COL_SURFACE), LV_PART_MAIN);
+    lv_obj_set_style_border_width(srv_btn, 1, LV_PART_MAIN);
+    lv_obj_set_style_border_color(srv_btn, lv_color_hex(COL_BORDER), LV_PART_MAIN);
+    lv_obj_set_style_shadow_width(srv_btn, 0, LV_PART_MAIN);
+    lv_obj_add_event_cb(srv_btn, open_host_kb_cb, LV_EVENT_CLICKED, this);
+    lv_obj_t *srv_n = lv_label_create(srv_btn);
+    lv_label_set_text(srv_n, "Server Host");
+    lv_obj_set_style_text_font(srv_n, &lv_font_montserrat_16, LV_PART_MAIN);
+    lv_obj_set_style_text_color(srv_n, lv_color_hex(COL_TEXT), LV_PART_MAIN);
+    lv_obj_set_pos(srv_n, 4, 2);
+    _cfg_server_val = lv_label_create(srv_btn);
+    lv_label_set_text(_cfg_server_val, "");
+    lv_obj_set_width(_cfg_server_val, 396);
+    lv_label_set_long_mode(_cfg_server_val, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_set_style_text_font(_cfg_server_val, &lv_font_montserrat_14, LV_PART_MAIN);
+    lv_obj_set_style_text_color(_cfg_server_val, lv_color_hex(COL_MUTED), LV_PART_MAIN);
+    lv_obj_set_pos(_cfg_server_val, 4, 26);
+
+    lv_obj_t *sd_btn = make_btn(
+        sheet, 424, 52, COL_CYAN, 0, LV_SYMBOL_SD_CARD "  Import /sdcard/jot_token.txt",
+        0x06101B, &lv_font_montserrat_16, import_sd_cb, this);
+    lv_obj_set_pos(sd_btn, 16, 274);
+
+    _cfg_clear_btn = make_btn(
+        sheet, 424, 48, COL_UNDO_BG, COL_UNDO_FG, "Clear Stored Token",
+        COL_UNDO_FG, &lv_font_montserrat_16, cfg_clear_token_cb, this);
+    lv_obj_set_pos(_cfg_clear_btn, 16, 340);
+    _cfg_clear_label = lv_obj_get_child(_cfg_clear_btn, 0);
+
+    refreshConfigSheet();
+}
+
+void Jot::refreshConfigSheet(void)
+{
+    if (_cfg_overlay == nullptr || _snap == nullptr) {
+        return;
+    }
+    jot_net_status_t net = {};
+    jot_ts_get_net_status(&net);
+
+    if (_cfg_ts_val != nullptr) {
+        char ts_txt[48];
+        if (net.ts_state == JOT_TS_CONNECTED && net.ts_ip_str[0]) {
+            snprintf(ts_txt, sizeof(ts_txt), "Connected %s", net.ts_ip_str);
+        } else {
+            snprintf(ts_txt, sizeof(ts_txt), "%s", net.ts_label);
+        }
+        lv_label_set_text(_cfg_ts_val, ts_txt);
+    }
+    if (_cfg_ts_switch != nullptr) {
+        _suppress_switch_evt = true;
+        if (net.ts_enabled) {
+            lv_obj_add_state(_cfg_ts_switch, LV_STATE_CHECKED);
+        } else {
+            lv_obj_clear_state(_cfg_ts_switch, LV_STATE_CHECKED);
+        }
+        _suppress_switch_evt = false;
+    }
+    if (_cfg_token_val != nullptr) {
+        lv_label_set_text(_cfg_token_val, _snap->token_hint);
+    }
+    if (_cfg_server_val != nullptr) {
+        char srv[128];
+        snprintf(srv, sizeof(srv), "%s:%u (%s)",
+                 _snap->host, static_cast<unsigned>(_snap->port), _snap->fallback_ip);
+        lv_label_set_text(_cfg_server_val, srv);
+    }
+    if (_clear_armed && static_cast<int32_t>(lv_tick_get() - _clear_arm_tick) >= 0) {
+        _clear_armed = false;
+        if (_cfg_clear_label != nullptr) {
+            lv_label_set_text(_cfg_clear_label, "Clear Stored Token");
+        }
+    }
+}
+
+void Jot::hideConfigSheet(void)
+{
+    if (_cfg_overlay != nullptr) {
+        lv_obj_del(_cfg_overlay);
+        _cfg_overlay = nullptr;
+        _cfg_ts_switch = nullptr;
+        _cfg_ts_val = nullptr;
+        _cfg_token_val = nullptr;
+        _cfg_server_val = nullptr;
+        _cfg_clear_btn = nullptr;
+        _cfg_clear_label = nullptr;
+    }
+}
+
+void Jot::showKeyboard(KbMode mode, const char *title, const char *initial, bool multiline)
+{
+    hideKeyboard();
+    if (_root == nullptr) {
+        return;
+    }
+    _kb_mode = mode;
+
+    _kb_overlay = lv_obj_create(_root);
+    lv_obj_remove_style_all(_kb_overlay);
+    lv_obj_set_size(_kb_overlay, 480, 480);
+    lv_obj_set_style_bg_color(_kb_overlay, lv_color_hex(COL_BG), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(_kb_overlay, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_add_flag(_kb_overlay, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_clear_flag(_kb_overlay, LV_OBJ_FLAG_SCROLLABLE);
+
+    _kb_title = lv_label_create(_kb_overlay);
+    lv_label_set_text(_kb_title, title);
+    lv_obj_set_style_text_font(_kb_title, &lv_font_montserrat_18, LV_PART_MAIN);
+    lv_obj_set_style_text_color(_kb_title, lv_color_hex(COL_TEXT), LV_PART_MAIN);
+    lv_obj_set_pos(_kb_title, 16, 16);
+
+    _kb_ta = lv_textarea_create(_kb_overlay);
+    lv_obj_set_size(_kb_ta, 448, multiline ? 132 : 58);
+    lv_obj_set_pos(_kb_ta, 16, 52);
+    lv_textarea_set_one_line(_kb_ta, !multiline);
+    lv_textarea_set_max_length(_kb_ta, multiline ? JOT_TEXT_MAX - 1 : JOT_TOKEN_MAX - 1);
+    lv_textarea_set_text(_kb_ta, initial ? initial : "");
+    lv_obj_set_style_bg_color(_kb_ta, lv_color_hex(COL_CARD), LV_PART_MAIN);
+    lv_obj_set_style_border_color(_kb_ta, lv_color_hex(COL_CYAN), LV_PART_MAIN);
+    lv_obj_set_style_text_color(_kb_ta, lv_color_hex(COL_TEXT), LV_PART_MAIN);
+    lv_obj_set_style_text_font(_kb_ta, multiline ? text_font_20() : &lv_font_montserrat_18, LV_PART_MAIN);
+
+    _kb = lv_keyboard_create(_kb_overlay);
+    lv_obj_set_size(_kb, 480, 260);
+    lv_obj_set_pos(_kb, 0, 200);
+    configure_ascii_keyboard(_kb);
+    lv_keyboard_set_textarea(_kb, _kb_ta);
+    lv_obj_add_event_cb(_kb, kb_event_cb, LV_EVENT_ALL, this);
+}
+
+void Jot::hideKeyboard(void)
+{
+    if (_kb_overlay != nullptr) {
+        lv_obj_del(_kb_overlay);
+        _kb_overlay = nullptr;
+        _kb_title = nullptr;
+        _kb_ta = nullptr;
+        _kb = nullptr;
+    }
+    _kb_mode = KbMode::None;
+}
+
+void Jot::submitKeyboard(void)
+{
+    if (_kb_ta == nullptr) {
+        hideKeyboard();
+        return;
+    }
+    const char *txt = lv_textarea_get_text(_kb_ta);
+    const KbMode mode = _kb_mode;
+    if (mode == KbMode::Token) {
+        (void)jot_backend_save_token(txt);
+    } else if (mode == KbMode::Transcript) {
+        jot_backend_update_transcript(txt);
+    } else if (mode == KbMode::Host) {
+        (void)jot_backend_save_server(txt, 0, nullptr);
+    }
+    hideKeyboard();
+    refreshConfigSheet();
+}
+
+void Jot::timer_cb(lv_timer_t *timer)
+{
+    auto *self = static_cast<Jot *>(lv_timer_get_user_data(timer));
+    if (self == nullptr || self->_snap == nullptr) {
+        return;
+    }
+    jot_backend_get_snapshot(self->_snap);
+    if (!self->_rendered_once ||
+            self->_snap->state_rev != self->_rendered_rev ||
+            self->_snap->state != self->_rendered_state) {
+        self->rebuildView(*self->_snap);
+    }
+    self->updateLiveWidgets(*self->_snap);
+    self->updateNotice(*self->_snap);
+
+    const uint32_t now = lv_tick_get();
+    if (now - self->_last_ts_poll_tick >= 500) {
+        self->_last_ts_poll_tick = now;
+        self->updateTopStatus();
+        self->refreshConfigSheet();
+    }
+}
+
+void Jot::ts_pill_cb(lv_event_t *e)
+{
+    auto *self = static_cast<Jot *>(lv_event_get_user_data(e));
+    if (self == nullptr) {
+        return;
+    }
+    jot_net_status_t net = {};
+    jot_ts_get_net_status(&net);
+    if (!net.wifi_connected) {
+        (void)jot_open_wlan_settings(self->getId());
+    } else if (!net.ts_enabled) {
+        (void)jot_ts_set_enabled(true);
+    } else {
+        self->showConfigSheet();
+    }
+}
+
+void Jot::gear_btn_cb(lv_event_t *e)
+{
+    auto *self = static_cast<Jot *>(lv_event_get_user_data(e));
+    if (self == nullptr) {
+        return;
+    }
+    if (self->_snap && self->_snap->state == JOT_STATE_RECORDING) {
+        return;
+    }
+    self->showConfigSheet();
+}
+
+void Jot::record_btn_cb(lv_event_t *e)
+{
+    (void)e;
+    jot_backend_record_start();
+}
+
+void Jot::stop_btn_cb(lv_event_t *e)
+{
+    (void)e;
+    jot_backend_record_stop();
+}
+
+void Jot::cancel_rec_cb(lv_event_t *e)
+{
+    (void)e;
+    jot_backend_record_cancel();
+}
+
+void Jot::cancel_op_cb(lv_event_t *e)
+{
+    (void)e;
+    jot_backend_cancel_op();
+}
+
+void Jot::retry_transcribe_cb(lv_event_t *e)
+{
+    (void)e;
+    jot_backend_retry_transcribe();
+}
+
+void Jot::discard_idle_cb(lv_event_t *e)
+{
+    (void)e;
+    jot_backend_discard_to_idle();
+}
+
+void Jot::send_capture_cb(lv_event_t *e)
+{
+    (void)e;
+    jot_backend_send_capture();
+}
+
+void Jot::back_review_cb(lv_event_t *e)
+{
+    (void)e;
+    jot_backend_back_to_review();
+}
+
+void Jot::edit_transcript_cb(lv_event_t *e)
+{
+    auto *self = static_cast<Jot *>(lv_event_get_user_data(e));
+    if (self && self->_snap) {
+        self->showKeyboard(KbMode::Transcript, "Edit Dictation", self->_snap->transcript, true);
+    }
+}
+
+void Jot::refresh_note_cb(lv_event_t *e)
+{
+    (void)e;
+    jot_backend_refresh_note();
+}
+
+void Jot::keep_note_cb(lv_event_t *e)
+{
+    (void)e;
+    jot_backend_keep_note();
+}
+
+void Jot::undo_outcome_cb(lv_event_t *e)
+{
+    const auto idx = static_cast<uint8_t>(reinterpret_cast<uintptr_t>(lv_event_get_user_data(e)));
+    jot_backend_undo_outcome(idx);
+}
+
+void Jot::import_sd_cb(lv_event_t *e)
+{
+    (void)e;
+    jot_backend_import_sd();
+}
+
+void Jot::open_token_kb_cb(lv_event_t *e)
+{
+    auto *self = static_cast<Jot *>(lv_event_get_user_data(e));
+    if (self) {
+        self->showKeyboard(KbMode::Token, "Enter Jot API Token", "", false);
+    }
+}
+
+void Jot::open_host_kb_cb(lv_event_t *e)
+{
+    auto *self = static_cast<Jot *>(lv_event_get_user_data(e));
+    if (self && self->_snap) {
+        self->showKeyboard(KbMode::Host, "Jot Server Hostname", self->_snap->host, false);
+    }
+}
+
+void Jot::open_wlan_cb(lv_event_t *e)
+{
+    auto *self = static_cast<Jot *>(lv_event_get_user_data(e));
+    if (self) {
+        (void)jot_open_wlan_settings(self->getId());
+    }
+}
+
+void Jot::enable_ts_cb(lv_event_t *e)
+{
+    (void)e;
+    (void)jot_ts_set_enabled(true);
+}
+
+void Jot::cfg_ts_switch_cb(lv_event_t *e)
+{
+    auto *self = static_cast<Jot *>(lv_event_get_user_data(e));
+    if (self == nullptr || self->_suppress_switch_evt) {
+        return;
+    }
+    const bool checked = lv_obj_has_state(self->_cfg_ts_switch, LV_STATE_CHECKED);
+    (void)jot_ts_set_enabled(checked);
+}
+
+void Jot::cfg_close_cb(lv_event_t *e)
+{
+    auto *self = static_cast<Jot *>(lv_event_get_user_data(e));
+    if (self) {
+        self->hideConfigSheet();
+    }
+}
+
+void Jot::cfg_clear_token_cb(lv_event_t *e)
+{
+    auto *self = static_cast<Jot *>(lv_event_get_user_data(e));
+    if (self == nullptr) {
+        return;
+    }
+    if (!self->_clear_armed) {
+        self->_clear_armed = true;
+        self->_clear_arm_tick = lv_tick_get() + 4000;
+        if (self->_cfg_clear_label != nullptr) {
+            lv_label_set_text(self->_cfg_clear_label, "Tap again to clear token");
+        }
+        return;
+    }
+    self->_clear_armed = false;
+    (void)jot_backend_clear_token();
+    self->hideConfigSheet();
+}
+
+void Jot::kb_event_cb(lv_event_t *e)
+{
+    auto *self = static_cast<Jot *>(lv_event_get_user_data(e));
+    if (self == nullptr) {
+        return;
+    }
+    const lv_event_code_t code = lv_event_get_code(e);
+    if (code == LV_EVENT_READY) {
+        self->submitKeyboard();
+    } else if (code == LV_EVENT_CANCEL) {
+        self->hideKeyboard();
+    }
+}
+
+} // namespace esp_brookesia::apps

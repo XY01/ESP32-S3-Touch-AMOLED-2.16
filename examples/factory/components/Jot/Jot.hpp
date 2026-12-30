@@ -1,0 +1,147 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Waveshare
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+
+#include "factory_io.h"
+#include "jot_backend.h"
+#include "systems/phone/esp_brookesia_phone_app.hpp"
+
+namespace esp_brookesia::apps {
+
+class Jot : public systems::phone::App {
+public:
+    static Jot *requestInstance(bool use_status_bar = false,
+                                bool use_navigation_bar = false);
+    ~Jot() override;
+
+protected:
+    Jot(bool use_status_bar, bool use_navigation_bar);
+
+    bool run(void) override;
+    bool back(void) override;
+    bool close(void) override;
+    bool init(void) override;
+    bool deinit(void) override;
+    bool pause(void) override;
+    bool resume(void) override;
+
+private:
+    static constexpr size_t WAVE_BAR_COUNT = 28;
+    static constexpr uint32_t UI_REFRESH_MS = 50;
+
+    enum class KbMode : uint8_t {
+        None = 0,
+        Token,
+        Transcript,
+        Host,
+        Port,
+        Ip,
+    };
+
+    static Jot *_instance;
+
+    lv_obj_t *_root = nullptr;
+    lv_obj_t *_ts_pill = nullptr;
+    lv_obj_t *_ts_dot = nullptr;
+    lv_obj_t *_ts_label = nullptr;
+    lv_obj_t *_gear_btn = nullptr;
+
+    lv_obj_t *_content = nullptr;
+    lv_obj_t *_notice_banner = nullptr;
+    lv_obj_t *_notice_label = nullptr;
+
+    /* Dynamic views rebuilt on state_rev change */
+    lv_obj_t *_view_container = nullptr;
+    lv_obj_t *_timer_label = nullptr;
+    lv_obj_t *_wave_bars[WAVE_BAR_COUNT] = {};
+    lv_obj_t *_stage_label = nullptr;
+    lv_obj_t *_progress_bar = nullptr;
+    lv_obj_t *_stage_elapsed_label = nullptr;
+
+    /* Config sheet overlay */
+    lv_obj_t *_cfg_overlay = nullptr;
+    lv_obj_t *_cfg_ts_switch = nullptr;
+    lv_obj_t *_cfg_ts_val = nullptr;
+    lv_obj_t *_cfg_token_val = nullptr;
+    lv_obj_t *_cfg_server_val = nullptr;
+    lv_obj_t *_cfg_clear_btn = nullptr;
+    lv_obj_t *_cfg_clear_label = nullptr;
+    bool _clear_armed = false;
+    uint32_t _clear_arm_tick = 0;
+
+    /* Keyboard overlay */
+    lv_obj_t *_kb_overlay = nullptr;
+    lv_obj_t *_kb_title = nullptr;
+    lv_obj_t *_kb_ta = nullptr;
+    lv_obj_t *_kb = nullptr;
+    KbMode _kb_mode = KbMode::None;
+
+    lv_timer_t *_timer = nullptr;
+
+    jot_snapshot_t *_snap = nullptr;
+    uint32_t _rendered_rev = 0;
+    jot_state_t _rendered_state = JOT_STATE_SETUP_NEEDED;
+    bool _rendered_once = false;
+    uint32_t _last_notice_rev = 0;
+    uint32_t _notice_hide_tick = 0;
+    uint8_t _wave_history[WAVE_BAR_COUNT] = {};
+    uint32_t _last_wave_tick = 0;
+    uint32_t _last_ts_poll_tick = 0;
+    bool _suppress_switch_evt = false;
+
+    void createUi(void);
+    void destroyUi(void);
+    void updateTopStatus(void);
+    void updateNotice(const jot_snapshot_t &snap);
+    void rebuildView(const jot_snapshot_t &snap);
+    void updateLiveWidgets(const jot_snapshot_t &snap);
+
+    void buildSetupView(lv_obj_t *parent);
+    void buildIdleView(lv_obj_t *parent);
+    void buildRecordingView(lv_obj_t *parent);
+    void buildProgressView(lv_obj_t *parent, bool is_transcribing, const jot_snapshot_t &snap);
+    void buildErrorView(lv_obj_t *parent, bool is_transcribe, const jot_snapshot_t &snap);
+    void buildReviewView(lv_obj_t *parent, const jot_snapshot_t &snap);
+    void buildRoutedView(lv_obj_t *parent, const jot_snapshot_t &snap);
+
+    void showConfigSheet(void);
+    void hideConfigSheet(void);
+    void refreshConfigSheet(void);
+
+    void showKeyboard(KbMode mode, const char *title, const char *initial, bool multiline);
+    void hideKeyboard(void);
+    void submitKeyboard(void);
+
+    static void timer_cb(lv_timer_t *timer);
+    static void ts_pill_cb(lv_event_t *e);
+    static void gear_btn_cb(lv_event_t *e);
+    static void record_btn_cb(lv_event_t *e);
+    static void stop_btn_cb(lv_event_t *e);
+    static void cancel_rec_cb(lv_event_t *e);
+    static void cancel_op_cb(lv_event_t *e);
+    static void retry_transcribe_cb(lv_event_t *e);
+    static void discard_idle_cb(lv_event_t *e);
+    static void send_capture_cb(lv_event_t *e);
+    static void back_review_cb(lv_event_t *e);
+    static void edit_transcript_cb(lv_event_t *e);
+    static void refresh_note_cb(lv_event_t *e);
+    static void keep_note_cb(lv_event_t *e);
+    static void undo_outcome_cb(lv_event_t *e);
+    static void import_sd_cb(lv_event_t *e);
+    static void open_token_kb_cb(lv_event_t *e);
+    static void open_host_kb_cb(lv_event_t *e);
+    static void open_wlan_cb(lv_event_t *e);
+    static void enable_ts_cb(lv_event_t *e);
+    static void cfg_ts_switch_cb(lv_event_t *e);
+    static void cfg_close_cb(lv_event_t *e);
+    static void cfg_clear_token_cb(lv_event_t *e);
+    static void kb_event_cb(lv_event_t *e);
+};
+
+} // namespace esp_brookesia::apps

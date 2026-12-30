@@ -1,0 +1,1349 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Waveshare
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+#include "jot_backend.h"
+
+#include <ctype.h>
+#include <math.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+
+#include "audio_session.h"
+#include "esp_heap_caps.h"
+#include "esp_log.h"
+#include "esp_random.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/event_groups.h"
+#include "freertos/queue.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+#include "jot_ts_bridge.h"
+#include "mbedtls/platform_util.h"
+#include "nvs.h"
+#include "storage_service.h"
+
+static const char *TAG = "jot_backend";
+static const char *MEM_TAG = "jot_mem";
+
+#define JOT_NVS_NAMESPACE         "jot"
+#define JOT_NVS_KEY_TOKEN         "token"
+#define JOT_NVS_KEY_HOST          "host"
+#define JOT_NVS_KEY_IP            "ip"
+#define JOT_NVS_KEY_PORT          "port"
+#define JOT_NVS_KEY_DEVICE_ID     "dev_id"
+#define JOT_NVS_KEY_AUTO_TS       "auto_ts"
+
+#define JOT_DEFAULT_HOST          "bradsmint-desktop.tailec0914.ts.net"
+#define JOT_DEFAULT_IP            "100.92.148.41"
+#define JOT_DEFAULT_PORT          8446
+#define JOT_DEFAULT_DEVICE_ID     "wavo01"
+
+#define JOT_SD_CFG_PATH           STORAGE_SERVICE_MOUNT_POINT "/jot.cfg"
+#define JOT_SD_TOKEN_PATH         STORAGE_SERVICE_MOUNT_POINT "/jot_token.txt"
+
+#define JOT_SAMPLE_RATE           16000
+#define JOT_BIT_WIDTH             16
+#define JOT_TDM_SLOTS             4
+#define JOT_MIC1_SLOT             0
+#define JOT_MIC2_SLOT             2
+#define JOT_READ_FRAMES           256
+#define JOT_SETTLE_READS          6
+#define JOT_BYTES_PER_SEC         (JOT_SAMPLE_RATE * 2)
+#define JOT_MAX_REC_SECONDS       90
+#define JOT_MIN_REC_BYTES         9600      /* 300 ms */
+#define JOT_MIN_CAP_BYTES         (10 * JOT_BYTES_PER_SEC + 44)
+#define JOT_PSRAM_RESERVE_BYTES   (1536 * 1024)
+#define JOT_DEFAULT_MIC_ANALOG_DB 36.0f
+#define JOT_DEFAULT_MIC_DIG_DB    6.0f
+
+#define JOT_WORKER_STACK_BYTES    10240
+#define JOT_WORKER_PRIO           4
+#define JOT_WORKER_DONE_BIT       BIT0
+
+typedef enum {
+    CMD_AUTO_INIT = 1,
+    CMD_RECORD_START,
+    CMD_RETRY_TRANSCRIBE,
+    CMD_SEND_CAPTURE,
+    CMD_REFRESH_NOTE,
+    CMD_UNDO_OUTCOME,
+    CMD_KEEP_NOTE,
+    CMD_IMPORT_SD,
+    CMD_EXIT,
+} jot_cmd_type_t;
+
+typedef struct {
+    jot_cmd_type_t type;
+    uint8_t index;
+} jot_cmd_t;
+
+static SemaphoreHandle_t s_mutex = NULL;
+static QueueHandle_t s_cmd_queue = NULL;
+static EventGroupHandle_t s_events = NULL;
+static TaskHandle_t s_worker_task = NULL;
+static jot_client_t *s_client = NULL;
+
+static jot_config_t s_cfg;
+static jot_snapshot_t *s_snap = NULL;
+static uint8_t *s_wav_buf = NULL;
+static size_t s_wav_len = 0;
+static char s_client_ref[JOT_CLIENT_REF_MAX];
+
+static volatile bool s_stop_record_req = false;
+static volatile bool s_cancel_record_req = false;
+static volatile bool s_abort_op_req = false;
+static atomic_uint s_elapsed_ms = 0;
+static atomic_uint s_audio_level = 0;
+static atomic_uint s_progress_pct = 0;
+static atomic_int s_progress_stage = JOT_PROGRESS_CONNECTING;
+
+static void log_mem(const char *phase)
+{
+    ESP_LOGI(MEM_TAG, "[%s] free_int=%u B min_int=%u B free_psram=%u B",
+             phase,
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+}
+
+static void trim_inplace(char *s)
+{
+    if (!s) {
+        return;
+    }
+    size_t len = strlen(s);
+    while (len > 0 && isspace((unsigned char)s[len - 1])) {
+        s[--len] = '\0';
+    }
+    size_t start = 0;
+    while (s[start] && isspace((unsigned char)s[start])) {
+        ++start;
+    }
+    if (start > 0) {
+        memmove(s, s + start, len - start + 1);
+    }
+}
+
+static void strip_quotes_inplace(char *s)
+{
+    if (!s) {
+        return;
+    }
+    const size_t len = strlen(s);
+    if (len >= 2 && ((s[0] == '"' && s[len - 1] == '"') ||
+                     (s[0] == '\'' && s[len - 1] == '\''))) {
+        s[len - 1] = '\0';
+        memmove(s, s + 1, len - 1);
+    }
+}
+
+static void sanitize_token_inplace(char *s)
+{
+    if (!s) {
+        return;
+    }
+    trim_inplace(s);
+    strip_quotes_inplace(s);
+    trim_inplace(s);
+    if (strncasecmp(s, "Bearer ", 7) == 0) {
+        memmove(s, s + 7, strlen(s + 7) + 1);
+        trim_inplace(s);
+    }
+}
+
+static void format_token_hint(const char *token, char *out, size_t out_size)
+{
+    if (!out || out_size == 0) {
+        return;
+    }
+    if (!token || !token[0]) {
+        strlcpy(out, "Not set", out_size);
+        return;
+    }
+    const size_t len = strlen(token);
+    if (len <= 10) {
+        snprintf(out, out_size, "Configured (%u)", (unsigned)len);
+        return;
+    }
+    snprintf(out, out_size, "%.4s...%s (%u)", token, token + len - 4, (unsigned)len);
+}
+
+static void write_le16(uint8_t *p, uint16_t v)
+{
+    p[0] = (uint8_t)(v & 0xFF);
+    p[1] = (uint8_t)((v >> 8) & 0xFF);
+}
+
+static void write_le32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v & 0xFF);
+    p[1] = (uint8_t)((v >> 8) & 0xFF);
+    p[2] = (uint8_t)((v >> 16) & 0xFF);
+    p[3] = (uint8_t)((v >> 24) & 0xFF);
+}
+
+static void write_wav_header(uint8_t hdr[44], uint32_t data_bytes)
+{
+    const uint32_t sample_rate = JOT_SAMPLE_RATE;
+    const uint16_t channels = 1;
+    const uint16_t bits = JOT_BIT_WIDTH;
+    const uint32_t byte_rate = sample_rate * channels * (bits / 8);
+    const uint16_t block_align = channels * (bits / 8);
+
+    memcpy(hdr + 0, "RIFF", 4);
+    write_le32(hdr + 4, 36 + data_bytes);
+    memcpy(hdr + 8, "WAVE", 4);
+    memcpy(hdr + 12, "fmt ", 4);
+    write_le32(hdr + 16, 16);
+    write_le16(hdr + 20, 1);
+    write_le16(hdr + 22, channels);
+    write_le32(hdr + 24, sample_rate);
+    write_le32(hdr + 28, byte_rate);
+    write_le16(hdr + 32, block_align);
+    write_le16(hdr + 34, bits);
+    memcpy(hdr + 36, "data", 4);
+    write_le32(hdr + 40, data_bytes);
+}
+
+static inline int16_t clamp_i16(int32_t sample)
+{
+    if (sample > INT16_MAX) {
+        return INT16_MAX;
+    }
+    if (sample < INT16_MIN) {
+        return INT16_MIN;
+    }
+    return (int16_t)sample;
+}
+
+static inline int16_t soft_limit_norm(float y, float knee, float ceiling)
+{
+    const float ay = fabsf(y);
+    float out = y;
+    if (ay > knee) {
+        const float excess = ay - knee;
+        const float headroom = ceiling - knee;
+        const float limited = knee + headroom * (excess / (excess + headroom));
+        out = (y < 0.0f) ? -limited : limited;
+    }
+    return clamp_i16((int32_t)lroundf(out * 32767.0f));
+}
+
+static uint8_t pcm_to_level(const int16_t *samples, size_t count)
+{
+    if (!samples || count == 0) {
+        return 0;
+    }
+    double sum_sq = 0.0;
+    for (size_t i = 0; i < count; ++i) {
+        const double s = (double)samples[i] / 32768.0;
+        sum_sq += s * s;
+    }
+    const double rms = sqrt(sum_sq / (double)count);
+    const double db = 20.0 * log10(rms + 1e-6);
+    double norm = (db + 58.0) / 54.0;
+    if (norm < 0.0) {
+        norm = 0.0;
+    } else if (norm > 1.0) {
+        norm = 1.0;
+    }
+    return (uint8_t)(norm * 100.0);
+}
+
+static void lock_state(void)
+{
+    if (s_mutex) {
+        xSemaphoreTake(s_mutex, portMAX_DELAY);
+    }
+}
+
+static void unlock_state(void)
+{
+    if (s_mutex) {
+        xSemaphoreGive(s_mutex);
+    }
+}
+
+static void publish_config_locked(void)
+{
+    if (!s_snap) {
+        return;
+    }
+    s_snap->has_token = (s_cfg.token[0] != '\0');
+    format_token_hint(s_cfg.token, s_snap->token_hint, sizeof(s_snap->token_hint));
+    strlcpy(s_snap->host, s_cfg.host, sizeof(s_snap->host));
+    strlcpy(s_snap->fallback_ip, s_cfg.fallback_ip, sizeof(s_snap->fallback_ip));
+    s_snap->port = s_cfg.port;
+    strlcpy(s_snap->device_id, s_cfg.device_id, sizeof(s_snap->device_id));
+    s_snap->auto_ts = s_cfg.auto_ts;
+}
+
+static void post_notice_locked(const char *msg, bool is_error)
+{
+    if (!s_snap || !msg) {
+        return;
+    }
+    strlcpy(s_snap->notice_msg, msg, sizeof(s_snap->notice_msg));
+    s_snap->notice_is_error = is_error;
+    s_snap->notice_rev++;
+}
+
+static void set_state_locked(jot_state_t st)
+{
+    if (!s_snap) {
+        return;
+    }
+    s_snap->state = st;
+    s_snap->state_rev++;
+}
+
+static void free_wav_buffer(void)
+{
+    free(s_wav_buf);
+    s_wav_buf = NULL;
+    s_wav_len = 0;
+}
+
+static void load_config_defaults(jot_config_t *cfg)
+{
+    memset(cfg, 0, sizeof(*cfg));
+    strlcpy(cfg->host, JOT_DEFAULT_HOST, sizeof(cfg->host));
+    strlcpy(cfg->fallback_ip, JOT_DEFAULT_IP, sizeof(cfg->fallback_ip));
+    cfg->port = JOT_DEFAULT_PORT;
+    strlcpy(cfg->device_id, JOT_DEFAULT_DEVICE_ID, sizeof(cfg->device_id));
+    cfg->auto_ts = true;
+}
+
+static void load_config_from_nvs(void)
+{
+    jot_config_t loaded;
+    load_config_defaults(&loaded);
+
+    nvs_handle_t h = 0;
+    if (nvs_open(JOT_NVS_NAMESPACE, NVS_READONLY, &h) == ESP_OK) {
+        size_t len = sizeof(loaded.token);
+        if (nvs_get_str(h, JOT_NVS_KEY_TOKEN, loaded.token, &len) != ESP_OK) {
+            loaded.token[0] = '\0';
+        }
+        len = sizeof(loaded.host);
+        if (nvs_get_str(h, JOT_NVS_KEY_HOST, loaded.host, &len) != ESP_OK || !loaded.host[0]) {
+            strlcpy(loaded.host, JOT_DEFAULT_HOST, sizeof(loaded.host));
+        }
+        len = sizeof(loaded.fallback_ip);
+        if (nvs_get_str(h, JOT_NVS_KEY_IP, loaded.fallback_ip, &len) != ESP_OK || !loaded.fallback_ip[0]) {
+            strlcpy(loaded.fallback_ip, JOT_DEFAULT_IP, sizeof(loaded.fallback_ip));
+        }
+        uint16_t port = JOT_DEFAULT_PORT;
+        if (nvs_get_u16(h, JOT_NVS_KEY_PORT, &port) == ESP_OK && port > 0) {
+            loaded.port = port;
+        }
+        len = sizeof(loaded.device_id);
+        if (nvs_get_str(h, JOT_NVS_KEY_DEVICE_ID, loaded.device_id, &len) != ESP_OK || !loaded.device_id[0]) {
+            strlcpy(loaded.device_id, JOT_DEFAULT_DEVICE_ID, sizeof(loaded.device_id));
+        }
+        uint8_t auto_ts = 1;
+        if (nvs_get_u8(h, JOT_NVS_KEY_AUTO_TS, &auto_ts) == ESP_OK) {
+            loaded.auto_ts = (auto_ts != 0);
+        }
+        nvs_close(h);
+    }
+
+    lock_state();
+    s_cfg = loaded;
+    publish_config_locked();
+    if (s_snap) {
+        set_state_locked(s_cfg.token[0] ? JOT_STATE_IDLE : JOT_STATE_SETUP_NEEDED);
+    }
+    unlock_state();
+    mbedtls_platform_zeroize(&loaded, sizeof(loaded));
+
+    ESP_LOGI(TAG, "Config loaded: host=%s port=%u ip=%s dev=%s token=%s auto_ts=%d",
+             s_cfg.host, (unsigned)s_cfg.port, s_cfg.fallback_ip, s_cfg.device_id,
+             s_cfg.token[0] ? "set" : "missing", (int)s_cfg.auto_ts);
+}
+
+static esp_err_t persist_config_to_nvs(const jot_config_t *cfg)
+{
+    nvs_handle_t h = 0;
+    esp_err_t err = nvs_open(JOT_NVS_NAMESPACE, NVS_READWRITE, &h);
+    if (err != ESP_OK) {
+        return err;
+    }
+    if (cfg->token[0]) {
+        err = nvs_set_str(h, JOT_NVS_KEY_TOKEN, cfg->token);
+    } else {
+        err = nvs_erase_key(h, JOT_NVS_KEY_TOKEN);
+        if (err == ESP_ERR_NVS_NOT_FOUND) {
+            err = ESP_OK;
+        }
+    }
+    if (err == ESP_OK) {
+        err = nvs_set_str(h, JOT_NVS_KEY_HOST, cfg->host);
+    }
+    if (err == ESP_OK) {
+        err = nvs_set_str(h, JOT_NVS_KEY_IP, cfg->fallback_ip);
+    }
+    if (err == ESP_OK) {
+        err = nvs_set_u16(h, JOT_NVS_KEY_PORT, cfg->port);
+    }
+    if (err == ESP_OK) {
+        err = nvs_set_str(h, JOT_NVS_KEY_DEVICE_ID, cfg->device_id);
+    }
+    if (err == ESP_OK) {
+        err = nvs_set_u8(h, JOT_NVS_KEY_AUTO_TS, cfg->auto_ts ? 1 : 0);
+    }
+    if (err == ESP_OK) {
+        err = nvs_commit(h);
+    }
+    nvs_close(h);
+    return err;
+}
+
+static void read_vrec_mic_gains(float *analog_db, float *digital_db)
+{
+    *analog_db = JOT_DEFAULT_MIC_ANALOG_DB;
+    *digital_db = JOT_DEFAULT_MIC_DIG_DB;
+    nvs_handle_t h = 0;
+    if (nvs_open("vrec", NVS_READONLY, &h) == ESP_OK) {
+        int16_t v = 0;
+        if (nvs_get_i16(h, "mic_ag", &v) == ESP_OK && v >= 0 && v <= 375) {
+            *analog_db = (float)v / 10.0f;
+        }
+        if (nvs_get_i16(h, "mic_dg", &v) == ESP_OK && v >= 0 && v <= 240) {
+            *digital_db = (float)v / 10.0f;
+        }
+        nvs_close(h);
+    }
+}
+
+static esp_err_t do_import_from_sd(bool silent_if_missing)
+{
+    storage_service_lease_t lease = {};
+    esp_err_t err = storage_service_acquire(&lease);
+    if (err != ESP_OK) {
+        if (!silent_if_missing) {
+            lock_state();
+            post_notice_locked("SD card unavailable", true);
+            unlock_state();
+        }
+        return err;
+    }
+
+    FILE *f = fopen(JOT_SD_CFG_PATH, "rb");
+    bool is_cfg_file = (f != NULL);
+    if (!f) {
+        f = fopen(JOT_SD_TOKEN_PATH, "rb");
+    }
+    if (!f) {
+        storage_service_release(&lease);
+        if (!silent_if_missing) {
+            lock_state();
+            post_notice_locked("No jot_token.txt on SD", true);
+            unlock_state();
+        }
+        return ESP_ERR_NOT_FOUND;
+    }
+
+    jot_config_t updated;
+    lock_state();
+    updated = s_cfg;
+    unlock_state();
+
+    bool got_token = false;
+    bool got_other = false;
+    char *line = (char *)heap_caps_malloc(384, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!line) {
+        line = (char *)malloc(384);
+    }
+    if (!line) {
+        fclose(f);
+        storage_service_release(&lease);
+        return ESP_ERR_NO_MEM;
+    }
+
+    while (fgets(line, 384, f) != NULL) {
+        trim_inplace(line);
+        if (!line[0] || line[0] == '#') {
+            continue;
+        }
+        char *eq = is_cfg_file ? strchr(line, '=') : NULL;
+        if (eq) {
+            *eq = '\0';
+            char *k = line;
+            char *v = eq + 1;
+            trim_inplace(k);
+            trim_inplace(v);
+            strip_quotes_inplace(v);
+            if (strcmp(k, "token") == 0) {
+                sanitize_token_inplace(v);
+                if (v[0]) {
+                    strlcpy(updated.token, v, sizeof(updated.token));
+                    got_token = true;
+                }
+            } else if (strcmp(k, "host") == 0 && v[0]) {
+                strlcpy(updated.host, v, sizeof(updated.host));
+                got_other = true;
+            } else if (strcmp(k, "ip") == 0 && v[0]) {
+                strlcpy(updated.fallback_ip, v, sizeof(updated.fallback_ip));
+                got_other = true;
+            } else if (strcmp(k, "port") == 0) {
+                const long p = strtol(v, NULL, 10);
+                if (p > 0 && p <= 65535) {
+                    updated.port = (uint16_t)p;
+                    got_other = true;
+                }
+            } else if (strcmp(k, "device_id") == 0 && v[0]) {
+                strlcpy(updated.device_id, v, sizeof(updated.device_id));
+                got_other = true;
+            } else if (strcmp(k, "auto_ts") == 0) {
+                updated.auto_ts = (strcmp(v, "1") == 0 || strcasecmp(v, "true") == 0 ||
+                                   strcasecmp(v, "yes") == 0 || strcasecmp(v, "on") == 0);
+                got_other = true;
+            }
+        } else if (!got_token) {
+            sanitize_token_inplace(line);
+            if (line[0]) {
+                strlcpy(updated.token, line, sizeof(updated.token));
+                got_token = true;
+                if (!is_cfg_file) {
+                    break;
+                }
+            }
+        }
+    }
+
+    mbedtls_platform_zeroize(line, 384);
+    free(line);
+    fclose(f);
+    storage_service_release(&lease);
+
+    if (!got_token && !got_other) {
+        mbedtls_platform_zeroize(&updated, sizeof(updated));
+        if (!silent_if_missing) {
+            lock_state();
+            post_notice_locked("No valid fields in SD file", true);
+            unlock_state();
+        }
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    err = persist_config_to_nvs(&updated);
+    if (err != ESP_OK) {
+        mbedtls_platform_zeroize(&updated, sizeof(updated));
+        lock_state();
+        post_notice_locked("Failed saving config to NVS", true);
+        unlock_state();
+        return err;
+    }
+
+    lock_state();
+    s_cfg = updated;
+    publish_config_locked();
+    if (s_snap && s_snap->state == JOT_STATE_SETUP_NEEDED && s_cfg.token[0]) {
+        set_state_locked(JOT_STATE_IDLE);
+    }
+    post_notice_locked(got_token ? "Imported token to NVS" : "Imported server config", false);
+    unlock_state();
+    mbedtls_platform_zeroize(&updated, sizeof(updated));
+    ESP_LOGI(TAG, "Imported Jot config from SD (token=%s, other=%d)",
+             got_token ? "updated" : "unchanged", (int)got_other);
+    return ESP_OK;
+}
+
+static void progress_cb(jot_progress_stage_t stage, uint8_t pct, void *user_data)
+{
+    (void)user_data;
+    atomic_store(&s_progress_stage, (int)stage);
+    atomic_store(&s_progress_pct, pct);
+}
+
+static void generate_client_ref(const char *dev_id, char *out, size_t out_size)
+{
+    const uint32_t ms = (uint32_t)(esp_timer_get_time() / 1000LL);
+    snprintf(out, out_size, "%s-%lu-%06lx",
+             dev_id && dev_id[0] ? dev_id : JOT_DEFAULT_DEVICE_ID,
+             (unsigned long)ms,
+             (unsigned long)(esp_random() & 0xFFFFFFu));
+}
+
+static void copy_cfg_snapshot(jot_config_t *out)
+{
+    lock_state();
+    *out = s_cfg;
+    unlock_state();
+}
+
+static void do_transcribe_wav(void)
+{
+    if (!s_wav_buf || s_wav_len <= 44) {
+        lock_state();
+        set_state_locked(JOT_STATE_IDLE);
+        post_notice_locked("No audio recorded", true);
+        unlock_state();
+        return;
+    }
+
+    jot_config_t cfg;
+    copy_cfg_snapshot(&cfg);
+    if (!cfg.token[0]) {
+        lock_state();
+        set_state_locked(JOT_STATE_SETUP_NEEDED);
+        post_notice_locked("Jot token required", true);
+        unlock_state();
+        return;
+    }
+
+    jot_net_status_t net = {};
+    jot_ts_get_net_status(&net);
+    if (!net.wifi_connected) {
+        lock_state();
+        s_snap->error_is_auth = false;
+        s_snap->error_is_wifi = true;
+        s_snap->last_http_status = 0;
+        strlcpy(s_snap->error_msg, "Wi-Fi is disconnected", sizeof(s_snap->error_msg));
+        set_state_locked(JOT_STATE_ERROR_TRANSCRIBE);
+        unlock_state();
+        mbedtls_platform_zeroize(&cfg, sizeof(cfg));
+        return;
+    }
+    if (cfg.auto_ts && !net.ts_enabled) {
+        (void)jot_ts_set_enabled(true);
+    }
+
+    s_abort_op_req = false;
+    atomic_store(&s_progress_stage, JOT_PROGRESS_CONNECTING);
+    atomic_store(&s_progress_pct, 0);
+    atomic_store(&s_elapsed_ms, 0);
+    lock_state();
+    s_snap->error_msg[0] = '\0';
+    s_snap->error_is_auth = false;
+    s_snap->error_is_wifi = false;
+    s_snap->last_http_status = 0;
+    set_state_locked(JOT_STATE_TRANSCRIBING);
+    unlock_state();
+
+    char *text_buf = (char *)heap_caps_malloc(JOT_TEXT_MAX, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!text_buf) {
+        text_buf = (char *)malloc(JOT_TEXT_MAX);
+    }
+    if (!text_buf) {
+        mbedtls_platform_zeroize(&cfg, sizeof(cfg));
+        lock_state();
+        strlcpy(s_snap->error_msg, "Out of memory", sizeof(s_snap->error_msg));
+        set_state_locked(JOT_STATE_ERROR_TRANSCRIBE);
+        unlock_state();
+        return;
+    }
+    text_buf[0] = '\0';
+
+    bool empty_speech = false;
+    int http_status = 0;
+    char err_msg[JOT_ERR_MSG_MAX] = {};
+    const int64_t t0 = esp_timer_get_time();
+
+    esp_err_t err = jot_client_transcribe_wav(
+        s_client, &cfg, s_wav_buf, s_wav_len, &s_abort_op_req, progress_cb, NULL,
+        text_buf, JOT_TEXT_MAX, &empty_speech, &http_status, err_msg, sizeof(err_msg));
+    mbedtls_platform_zeroize(&cfg, sizeof(cfg));
+
+    atomic_store(&s_elapsed_ms, (uint32_t)((esp_timer_get_time() - t0) / 1000LL));
+
+    if (err == ESP_OK && empty_speech) {
+        free_wav_buffer();
+        jot_client_close(s_client);
+        lock_state();
+        set_state_locked(JOT_STATE_IDLE);
+        post_notice_locked("No speech detected - tap to try again", false);
+        unlock_state();
+    } else if (err == ESP_OK) {
+        lock_state();
+        strlcpy(s_snap->transcript, text_buf, sizeof(s_snap->transcript));
+        generate_client_ref(s_cfg.device_id, s_client_ref, sizeof(s_client_ref));
+        memset(&s_snap->note, 0, sizeof(s_snap->note));
+        set_state_locked(JOT_STATE_REVIEW);
+        unlock_state();
+    } else if (s_abort_op_req) {
+        free_wav_buffer();
+        jot_client_close(s_client);
+        lock_state();
+        set_state_locked(JOT_STATE_IDLE);
+        post_notice_locked("Cancelled", false);
+        unlock_state();
+    } else {
+        lock_state();
+        s_snap->last_http_status = http_status;
+        s_snap->error_is_auth = (http_status == 401 || http_status == 403);
+        s_snap->error_is_wifi = false;
+        strlcpy(s_snap->error_msg, err_msg[0] ? err_msg : "Upload failed", sizeof(s_snap->error_msg));
+        set_state_locked(JOT_STATE_ERROR_TRANSCRIBE);
+        unlock_state();
+    }
+
+    free(text_buf);
+}
+
+static void do_record_start(void)
+{
+    free_wav_buffer();
+
+    const size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    const size_t want_max = (size_t)JOT_MAX_REC_SECONDS * JOT_BYTES_PER_SEC + 44;
+    if (largest <= JOT_PSRAM_RESERVE_BYTES + JOT_MIN_CAP_BYTES) {
+        lock_state();
+        post_notice_locked("Low memory for recording", true);
+        set_state_locked(JOT_STATE_IDLE);
+        unlock_state();
+        return;
+    }
+    size_t cap = largest - JOT_PSRAM_RESERVE_BYTES;
+    if (cap > want_max) {
+        cap = want_max;
+    }
+    const size_t max_pcm_bytes = cap - 44;
+
+    s_wav_buf = (uint8_t *)heap_caps_malloc(cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!s_wav_buf) {
+        lock_state();
+        post_notice_locked("PSRAM allocation failed", true);
+        set_state_locked(JOT_STATE_IDLE);
+        unlock_state();
+        return;
+    }
+
+    const size_t raw_bytes = JOT_READ_FRAMES * JOT_TDM_SLOTS * sizeof(int16_t);
+    int16_t *raw = (int16_t *)heap_caps_malloc(raw_bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    int16_t *mono = (int16_t *)heap_caps_malloc(JOT_READ_FRAMES * sizeof(int16_t),
+                                                MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    bool acquired = false;
+    size_t pcm_bytes = 0;
+
+    if (!raw || !mono) {
+        free(raw);
+        free(mono);
+        free_wav_buffer();
+        lock_state();
+        post_notice_locked("Out of internal memory", true);
+        set_state_locked(JOT_STATE_IDLE);
+        unlock_state();
+        return;
+    }
+
+    esp_err_t ret = audio_session_acquire(AUDIO_OWNER_JOT);
+    if (ret != ESP_OK) {
+        free(raw);
+        free(mono);
+        free_wav_buffer();
+        lock_state();
+        post_notice_locked("Audio device busy", true);
+        set_state_locked(JOT_STATE_IDLE);
+        unlock_state();
+        return;
+    }
+    acquired = true;
+
+    float analog_db = JOT_DEFAULT_MIC_ANALOG_DB;
+    float digital_db = JOT_DEFAULT_MIC_DIG_DB;
+    read_vrec_mic_gains(&analog_db, &digital_db);
+
+    ret = session_codec_init();
+    if (ret == ESP_OK) {
+        ret = session_codec_set_voice_fs(
+            JOT_SAMPLE_RATE, JOT_BIT_WIDTH, JOT_TDM_SLOTS,
+            ES7210_TDM_ALL_SLOTS_MASK, ES7210_PHYSICAL_FRONT_MIC_MASK);
+    }
+    if (ret == ESP_OK) {
+        (void)session_codec_mute_set(true);
+        ret = session_codec_set_in_channel_gain(ES7210_PHYSICAL_FRONT_MIC_MASK, analog_db);
+    }
+    if (ret == ESP_OK) {
+        ret = session_codec_set_adc_digital_gain(ES7210_PHYSICAL_FRONT_MIC_MASK, digital_db);
+    }
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "ES7210 init failed: %s", esp_err_to_name(ret));
+        (void)session_codec_dev_stop();
+        (void)audio_session_release(AUDIO_OWNER_JOT);
+        free(raw);
+        free(mono);
+        free_wav_buffer();
+        lock_state();
+        post_notice_locked("Microphone init failed", true);
+        set_state_locked(JOT_STATE_IDLE);
+        unlock_state();
+        return;
+    }
+
+    s_stop_record_req = false;
+    s_cancel_record_req = false;
+    atomic_store(&s_elapsed_ms, 0);
+    atomic_store(&s_audio_level, 0);
+    lock_state();
+    set_state_locked(JOT_STATE_RECORDING);
+    unlock_state();
+    log_mem("record_start");
+
+    ESP_LOGI(TAG, "Recording started: 16kHz mono (cap=%u B, analog=%.1fdB, digital=+%.1fdB)",
+             (unsigned)cap, (double)analog_db, (double)digital_db);
+
+    for (int i = 0; i < JOT_SETTLE_READS && !s_stop_record_req && !s_cancel_record_req; ++i) {
+        size_t discard = 0;
+        (void)session_i2s_read(raw, raw_bytes, &discard, 1000);
+    }
+
+    while (!s_stop_record_req && !s_cancel_record_req && pcm_bytes + (JOT_READ_FRAMES * 2) <= max_pcm_bytes) {
+        size_t bytes_read = 0;
+        ret = session_i2s_read(raw, raw_bytes, &bytes_read, 1000);
+        if (ret != ESP_OK || bytes_read < raw_bytes) {
+            if (s_stop_record_req || s_cancel_record_req) {
+                break;
+            }
+            vTaskDelay(pdMS_TO_TICKS(10));
+            continue;
+        }
+        for (size_t i = 0; i < JOT_READ_FRAMES; ++i) {
+            const int32_t m1 = raw[i * JOT_TDM_SLOTS + JOT_MIC1_SLOT];
+            const int32_t m2 = raw[i * JOT_TDM_SLOTS + JOT_MIC2_SLOT];
+            const int32_t sum = m1 + m2;
+            mono[i] = (sum >= -26214 && sum <= 26214)
+                          ? (int16_t)sum
+                          : soft_limit_norm((float)sum / 32768.0f, 0.80f, 0.98f);
+        }
+        memcpy(s_wav_buf + 44 + pcm_bytes, mono, JOT_READ_FRAMES * sizeof(int16_t));
+        pcm_bytes += JOT_READ_FRAMES * sizeof(int16_t);
+        atomic_store(&s_audio_level, pcm_to_level(mono, JOT_READ_FRAMES));
+        atomic_store(&s_elapsed_ms, (uint32_t)(((uint64_t)pcm_bytes * 1000ULL) / JOT_BYTES_PER_SEC));
+    }
+
+    if (acquired) {
+        (void)session_codec_dev_stop();
+        (void)audio_session_release(AUDIO_OWNER_JOT);
+    }
+    free(mono);
+    free(raw);
+    atomic_store(&s_audio_level, 0);
+
+    if (s_cancel_record_req) {
+        free_wav_buffer();
+        lock_state();
+        set_state_locked(JOT_STATE_IDLE);
+        unlock_state();
+        return;
+    }
+
+    if (pcm_bytes < JOT_MIN_REC_BYTES) {
+        free_wav_buffer();
+        lock_state();
+        set_state_locked(JOT_STATE_IDLE);
+        post_notice_locked("Hold or speak a bit longer", false);
+        unlock_state();
+        return;
+    }
+
+    write_wav_header(s_wav_buf, (uint32_t)pcm_bytes);
+    s_wav_len = 44 + pcm_bytes;
+    ESP_LOGI(TAG, "Captured %u bytes PCM (%u ms)", (unsigned)pcm_bytes,
+             (unsigned)(((uint64_t)pcm_bytes * 1000ULL) / JOT_BYTES_PER_SEC));
+
+    do_transcribe_wav();
+}
+
+static void do_send_capture(void)
+{
+    jot_config_t cfg;
+    char *text_copy = (char *)heap_caps_malloc(JOT_TEXT_MAX, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!text_copy) {
+        text_copy = (char *)malloc(JOT_TEXT_MAX);
+    }
+    if (!text_copy) {
+        return;
+    }
+    char ref_copy[JOT_CLIENT_REF_MAX];
+    lock_state();
+    cfg = s_cfg;
+    strlcpy(text_copy, s_snap->transcript, JOT_TEXT_MAX);
+    if (!s_client_ref[0]) {
+        generate_client_ref(cfg.device_id, s_client_ref, sizeof(s_client_ref));
+    }
+    strlcpy(ref_copy, s_client_ref, sizeof(ref_copy));
+    s_snap->error_msg[0] = '\0';
+    s_snap->error_is_auth = false;
+    s_snap->error_is_wifi = false;
+    s_snap->last_http_status = 0;
+    set_state_locked(JOT_STATE_SENDING_ROUTING);
+    unlock_state();
+
+    s_abort_op_req = false;
+    atomic_store(&s_progress_stage, JOT_PROGRESS_SENDING);
+    atomic_store(&s_progress_pct, 0);
+
+    jot_note_result_t res;
+    memset(&res, 0, sizeof(res));
+    int http_status = 0;
+    char err_msg[JOT_ERR_MSG_MAX] = {};
+
+    esp_err_t err = jot_client_capture_and_route(
+        s_client, &cfg, text_copy, ref_copy, &s_abort_op_req, progress_cb, NULL,
+        &res, &http_status, err_msg, sizeof(err_msg));
+    mbedtls_platform_zeroize(&cfg, sizeof(cfg));
+    free(text_copy);
+
+    if (err == ESP_OK) {
+        free_wav_buffer();
+        jot_client_close(s_client);
+        lock_state();
+        s_snap->note = res;
+        set_state_locked(JOT_STATE_ROUTED);
+        unlock_state();
+    } else {
+        lock_state();
+        s_snap->last_http_status = http_status;
+        s_snap->error_is_auth = (http_status == 401 || http_status == 403);
+        s_snap->error_is_wifi = false;
+        strlcpy(s_snap->error_msg, err_msg[0] ? err_msg : "Send failed", sizeof(s_snap->error_msg));
+        set_state_locked(JOT_STATE_ERROR_CAPTURE);
+        unlock_state();
+    }
+}
+
+static void do_refresh_note(void)
+{
+    jot_config_t cfg;
+    char note_id[JOT_ID_MAX];
+    lock_state();
+    cfg = s_cfg;
+    strlcpy(note_id, s_snap->note.note_id, sizeof(note_id));
+    s_snap->refresh_pending = true;
+    unlock_state();
+
+    if (!note_id[0]) {
+        lock_state();
+        s_snap->refresh_pending = false;
+        unlock_state();
+        return;
+    }
+
+    jot_note_result_t res;
+    memset(&res, 0, sizeof(res));
+    int status = 0;
+    char err_msg[JOT_ERR_MSG_MAX] = {};
+    s_abort_op_req = false;
+    esp_err_t err = jot_client_refresh_note(
+        s_client, &cfg, note_id, &s_abort_op_req, &res, &status, err_msg, sizeof(err_msg));
+    mbedtls_platform_zeroize(&cfg, sizeof(cfg));
+    jot_client_close(s_client);
+
+    lock_state();
+    s_snap->refresh_pending = false;
+    if (err == ESP_OK) {
+        res.kept_as_note = s_snap->note.kept_as_note;
+        s_snap->note = res;
+        s_snap->state_rev++;
+    } else {
+        post_notice_locked(err_msg[0] ? err_msg : "Refresh failed", true);
+    }
+    unlock_state();
+}
+
+static void do_undo_outcome(uint8_t idx)
+{
+    jot_config_t cfg;
+    char note_id[JOT_ID_MAX];
+    char target_type[24];
+    char target_id[JOT_ID_MAX];
+
+    lock_state();
+    if (idx >= s_snap->note.outcome_count || s_snap->note.outcomes[idx].undone) {
+        unlock_state();
+        return;
+    }
+    cfg = s_cfg;
+    strlcpy(note_id, s_snap->note.note_id, sizeof(note_id));
+    strlcpy(target_type, s_snap->note.outcomes[idx].target_type, sizeof(target_type));
+    strlcpy(target_id, s_snap->note.outcomes[idx].target_id, sizeof(target_id));
+    s_snap->note.outcomes[idx].undo_pending = true;
+    s_snap->state_rev++;
+    unlock_state();
+
+    int status = 0;
+    char err_msg[JOT_ERR_MSG_MAX] = {};
+    s_abort_op_req = false;
+    esp_err_t err = jot_client_undo_outcome(
+        s_client, &cfg, note_id, target_type, target_id, &s_abort_op_req,
+        &status, err_msg, sizeof(err_msg));
+    mbedtls_platform_zeroize(&cfg, sizeof(cfg));
+    jot_client_close(s_client);
+
+    lock_state();
+    if (idx < s_snap->note.outcome_count) {
+        s_snap->note.outcomes[idx].undo_pending = false;
+        if (err == ESP_OK) {
+            s_snap->note.outcomes[idx].undone = true;
+            post_notice_locked("Undone", false);
+        } else {
+            post_notice_locked(err_msg[0] ? err_msg : "Undo failed", true);
+        }
+        s_snap->state_rev++;
+    }
+    unlock_state();
+}
+
+static void do_keep_note(void)
+{
+    jot_config_t cfg;
+    char note_id[JOT_ID_MAX];
+
+    lock_state();
+    if (!s_snap->note.note_id[0] || s_snap->note.kept_as_note) {
+        unlock_state();
+        return;
+    }
+    cfg = s_cfg;
+    strlcpy(note_id, s_snap->note.note_id, sizeof(note_id));
+    s_snap->keep_note_pending = true;
+    s_snap->state_rev++;
+    unlock_state();
+
+    int status = 0;
+    char err_msg[JOT_ERR_MSG_MAX] = {};
+    s_abort_op_req = false;
+    esp_err_t err = jot_client_keep_note(
+        s_client, &cfg, note_id, &s_abort_op_req, &status, err_msg, sizeof(err_msg));
+    mbedtls_platform_zeroize(&cfg, sizeof(cfg));
+    jot_client_close(s_client);
+
+    lock_state();
+    s_snap->keep_note_pending = false;
+    if (err == ESP_OK) {
+        s_snap->note.kept_as_note = true;
+        s_snap->note.still_classifying = false;
+        post_notice_locked("Kept as Note", false);
+    } else {
+        post_notice_locked(err_msg[0] ? err_msg : "Keep as Note failed", true);
+    }
+    s_snap->state_rev++;
+    unlock_state();
+}
+
+static void jot_worker_task(void *arg)
+{
+    (void)arg;
+    log_mem("worker_started");
+
+    jot_cmd_t cmd;
+    while (xQueueReceive(s_cmd_queue, &cmd, portMAX_DELAY) == pdTRUE) {
+        if (cmd.type == CMD_EXIT) {
+            break;
+        }
+        switch (cmd.type) {
+        case CMD_AUTO_INIT:
+            load_config_from_nvs();
+            if (!s_cfg.token[0]) {
+                (void)do_import_from_sd(true);
+            }
+            if (s_cfg.auto_ts) {
+                jot_net_status_t net = {};
+                jot_ts_get_net_status(&net);
+                if (net.wifi_connected && !net.ts_enabled) {
+                    ESP_LOGI(TAG, "Auto-enabling Tailscale for Jot");
+                    (void)jot_ts_set_enabled(true);
+                }
+            }
+            break;
+        case CMD_RECORD_START:
+            do_record_start();
+            break;
+        case CMD_RETRY_TRANSCRIBE:
+            do_transcribe_wav();
+            break;
+        case CMD_SEND_CAPTURE:
+            do_send_capture();
+            break;
+        case CMD_REFRESH_NOTE:
+            do_refresh_note();
+            break;
+        case CMD_UNDO_OUTCOME:
+            do_undo_outcome(cmd.index);
+            break;
+        case CMD_KEEP_NOTE:
+            do_keep_note();
+            break;
+        case CMD_IMPORT_SD:
+            (void)do_import_from_sd(false);
+            break;
+        default:
+            break;
+        }
+    }
+
+    jot_client_close(s_client);
+    free_wav_buffer();
+    log_mem("worker_exit");
+    s_worker_task = NULL;
+    xEventGroupSetBits(s_events, JOT_WORKER_DONE_BIT);
+    vTaskDelete(NULL);
+}
+
+static void enqueue_cmd(jot_cmd_type_t type, uint8_t index)
+{
+    if (!s_cmd_queue) {
+        return;
+    }
+    jot_cmd_t cmd = { .type = type, .index = index };
+    (void)xQueueSend(s_cmd_queue, &cmd, 0);
+}
+
+esp_err_t jot_backend_start(void)
+{
+    if (s_worker_task) {
+        return ESP_OK;
+    }
+    if (!s_mutex) {
+        s_mutex = xSemaphoreCreateMutex();
+    }
+    if (!s_cmd_queue) {
+        s_cmd_queue = xQueueCreate(8, sizeof(jot_cmd_t));
+    }
+    if (!s_events) {
+        s_events = xEventGroupCreate();
+    }
+    if (!s_snap) {
+        s_snap = (jot_snapshot_t *)heap_caps_calloc(1, sizeof(jot_snapshot_t),
+                                                    MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!s_snap) {
+            s_snap = (jot_snapshot_t *)calloc(1, sizeof(jot_snapshot_t));
+        }
+    }
+    if (!s_client) {
+        s_client = jot_client_create();
+    }
+    if (!s_mutex || !s_cmd_queue || !s_events || !s_snap || !s_client) {
+        return ESP_ERR_NO_MEM;
+    }
+
+    xEventGroupClearBits(s_events, JOT_WORKER_DONE_BIT);
+    s_stop_record_req = false;
+    s_cancel_record_req = false;
+    s_abort_op_req = false;
+    load_config_defaults(&s_cfg);
+    lock_state();
+    memset(s_snap, 0, sizeof(*s_snap));
+    publish_config_locked();
+    unlock_state();
+
+    if (xTaskCreatePinnedToCore(
+            jot_worker_task, "jot_wrk", JOT_WORKER_STACK_BYTES,
+            NULL, JOT_WORKER_PRIO, &s_worker_task, PRO_CPU_NUM) != pdPASS) {
+        s_worker_task = NULL;
+        return ESP_ERR_NO_MEM;
+    }
+
+    enqueue_cmd(CMD_AUTO_INIT, 0);
+    return ESP_OK;
+}
+
+void jot_backend_pause(void)
+{
+    if (!s_worker_task) {
+        return;
+    }
+    lock_state();
+    const bool recording = (s_snap && s_snap->state == JOT_STATE_RECORDING);
+    unlock_state();
+    if (recording) {
+        s_cancel_record_req = true;
+        for (int i = 0; i < 50 && audio_session_get_owner() == AUDIO_OWNER_JOT; ++i) {
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
+    }
+}
+
+void jot_backend_stop(void)
+{
+    if (s_worker_task) {
+        s_cancel_record_req = true;
+        s_abort_op_req = true;
+        jot_cmd_t exit_cmd = { .type = CMD_EXIT, .index = 0 };
+        (void)xQueueSend(s_cmd_queue, &exit_cmd, pdMS_TO_TICKS(100));
+        (void)xEventGroupWaitBits(s_events, JOT_WORKER_DONE_BIT, pdTRUE, pdFALSE, pdMS_TO_TICKS(4000));
+    }
+    jot_client_destroy(s_client);
+    s_client = NULL;
+    free_wav_buffer();
+    s_client_ref[0] = '\0';
+}
+
+void jot_backend_get_snapshot(jot_snapshot_t *out)
+{
+    if (!out) {
+        return;
+    }
+    if (!s_snap) {
+        memset(out, 0, sizeof(*out));
+        return;
+    }
+    lock_state();
+    *out = *s_snap;
+    unlock_state();
+    out->elapsed_ms = (uint32_t)atomic_load(&s_elapsed_ms);
+    out->audio_level = (uint8_t)atomic_load(&s_audio_level);
+    out->progress_pct = (uint8_t)atomic_load(&s_progress_pct);
+    out->progress_stage = (jot_progress_stage_t)atomic_load(&s_progress_stage);
+}
+
+void jot_backend_record_start(void)
+{
+    enqueue_cmd(CMD_RECORD_START, 0);
+}
+
+void jot_backend_record_stop(void)
+{
+    s_stop_record_req = true;
+}
+
+void jot_backend_record_cancel(void)
+{
+    s_cancel_record_req = true;
+}
+
+void jot_backend_cancel_op(void)
+{
+    s_abort_op_req = true;
+}
+
+void jot_backend_retry_transcribe(void)
+{
+    enqueue_cmd(CMD_RETRY_TRANSCRIBE, 0);
+}
+
+void jot_backend_discard_to_idle(void)
+{
+    free_wav_buffer();
+    jot_client_close(s_client);
+    s_client_ref[0] = '\0';
+    atomic_store(&s_elapsed_ms, 0);
+    atomic_store(&s_audio_level, 0);
+    lock_state();
+    s_snap->transcript[0] = '\0';
+    memset(&s_snap->note, 0, sizeof(s_snap->note));
+    s_snap->error_msg[0] = '\0';
+    s_snap->error_is_auth = false;
+    s_snap->error_is_wifi = false;
+    s_snap->last_http_status = 0;
+    set_state_locked(s_cfg.token[0] ? JOT_STATE_IDLE : JOT_STATE_SETUP_NEEDED);
+    unlock_state();
+}
+
+void jot_backend_update_transcript(const char *text)
+{
+    if (!s_snap || !text) {
+        return;
+    }
+    lock_state();
+    strlcpy(s_snap->transcript, text, sizeof(s_snap->transcript));
+    s_snap->state_rev++;
+    unlock_state();
+}
+
+void jot_backend_send_capture(void)
+{
+    enqueue_cmd(CMD_SEND_CAPTURE, 0);
+}
+
+void jot_backend_back_to_review(void)
+{
+    lock_state();
+    set_state_locked(JOT_STATE_REVIEW);
+    unlock_state();
+}
+
+void jot_backend_refresh_note(void)
+{
+    enqueue_cmd(CMD_REFRESH_NOTE, 0);
+}
+
+void jot_backend_undo_outcome(uint8_t index)
+{
+    enqueue_cmd(CMD_UNDO_OUTCOME, index);
+}
+
+void jot_backend_keep_note(void)
+{
+    enqueue_cmd(CMD_KEEP_NOTE, 0);
+}
+
+void jot_backend_import_sd(void)
+{
+    enqueue_cmd(CMD_IMPORT_SD, 0);
+}
+
+esp_err_t jot_backend_save_token(const char *token)
+{
+    jot_config_t updated;
+    lock_state();
+    updated = s_cfg;
+    unlock_state();
+
+    if (token) {
+        strlcpy(updated.token, token, sizeof(updated.token));
+        sanitize_token_inplace(updated.token);
+    } else {
+        updated.token[0] = '\0';
+    }
+
+    esp_err_t err = persist_config_to_nvs(&updated);
+    if (err == ESP_OK) {
+        lock_state();
+        s_cfg = updated;
+        publish_config_locked();
+        if (s_snap->state == JOT_STATE_SETUP_NEEDED && s_cfg.token[0]) {
+            set_state_locked(JOT_STATE_IDLE);
+        } else if (!s_cfg.token[0] && s_snap->state == JOT_STATE_IDLE) {
+            set_state_locked(JOT_STATE_SETUP_NEEDED);
+        }
+        post_notice_locked(s_cfg.token[0] ? "Token saved" : "Token cleared", false);
+        unlock_state();
+    }
+    mbedtls_platform_zeroize(&updated, sizeof(updated));
+    return err;
+}
+
+esp_err_t jot_backend_clear_token(void)
+{
+    return jot_backend_save_token("");
+}
+
+esp_err_t jot_backend_save_server(const char *host, uint16_t port, const char *fallback_ip)
+{
+    jot_config_t updated;
+    lock_state();
+    updated = s_cfg;
+    unlock_state();
+
+    if (host && host[0]) {
+        strlcpy(updated.host, host, sizeof(updated.host));
+        trim_inplace(updated.host);
+    }
+    if (port > 0) {
+        updated.port = port;
+    }
+    if (fallback_ip && fallback_ip[0]) {
+        strlcpy(updated.fallback_ip, fallback_ip, sizeof(updated.fallback_ip));
+        trim_inplace(updated.fallback_ip);
+    }
+
+    esp_err_t err = persist_config_to_nvs(&updated);
+    if (err == ESP_OK) {
+        lock_state();
+        s_cfg = updated;
+        publish_config_locked();
+        post_notice_locked("Server settings saved", false);
+        unlock_state();
+    }
+    mbedtls_platform_zeroize(&updated, sizeof(updated));
+    return err;
+}
