@@ -47,6 +47,9 @@ private:
     static Jot *_instance;
 
     lv_obj_t *_root = nullptr;
+    lv_obj_t *_back_btn = nullptr;
+    lv_obj_t *_recent_btn = nullptr;
+    lv_obj_t *_recent_btn_label = nullptr;
     lv_obj_t *_ts_pill = nullptr;
     lv_obj_t *_ts_dot = nullptr;
     lv_obj_t *_ts_label = nullptr;
@@ -77,6 +80,16 @@ private:
     lv_obj_t *_cfg_clear_label = nullptr;
     bool _clear_armed = false;
     uint32_t _clear_arm_tick = 0;
+
+    /* Recent notes overlay */
+    lv_obj_t *_recent_overlay = nullptr;
+    lv_obj_t *_recent_content = nullptr;
+    jot_history_entry_t *_recent_entries = nullptr;
+    size_t _recent_entry_count = 0;
+    uint32_t _recent_selected_seq = 0;
+    uint32_t _rendered_history_rev = 0;
+    uint8_t _last_recent_btn_count = 255;
+    bool _recent_dirty = false;
 
     /* Keyboard overlay */
     lv_obj_t *_kb_overlay = nullptr;
@@ -118,11 +131,19 @@ private:
     void hideConfigSheet(void);
     void refreshConfigSheet(void);
 
+    void showRecentView(void);
+    void hideRecentView(void);
+    void refreshRecentView(void);
+    void buildRecentList(lv_obj_t *parent);
+    void buildRecentDetail(lv_obj_t *parent, const jot_history_entry_t &entry);
+
     void showKeyboard(KbMode mode, const char *title, const char *initial, bool multiline);
     void hideKeyboard(void);
     void submitKeyboard(void);
 
     static void timer_cb(lv_timer_t *timer);
+    static void header_back_cb(lv_event_t *e);
+    static void recent_btn_cb(lv_event_t *e);
     static void ts_pill_cb(lv_event_t *e);
     static void gear_btn_cb(lv_event_t *e);
     static void record_btn_cb(lv_event_t *e);
@@ -144,8 +165,15 @@ private:
     static void enable_ts_cb(lv_event_t *e);
     static void cfg_ts_switch_cb(lv_event_t *e);
     static void cfg_close_cb(lv_event_t *e);
+    static void cfg_backdrop_cb(lv_event_t *e);
     static void cfg_clear_token_cb(lv_event_t *e);
     static void check_health_cb(lv_event_t *e);
+    static void recent_back_cb(lv_event_t *e);
+    static void recent_detail_back_cb(lv_event_t *e);
+    static void recent_select_cb(lv_event_t *e);
+    static void recent_refresh_cb(lv_event_t *e);
+    static void recent_keep_cb(lv_event_t *e);
+    static void recent_undo_cb(lv_event_t *e);
     static void kb_back_cb(lv_event_t *e);
     static void kb_done_cb(lv_event_t *e);
     static void kb_event_cb(lv_event_t *e);

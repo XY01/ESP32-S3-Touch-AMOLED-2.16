@@ -35,6 +35,17 @@ typedef enum {
     JOT_HEALTH_ERROR,
 } jot_health_state_t;
 
+#define JOT_HISTORY_MAX         12
+#define JOT_HISTORY_SNIPPET_MAX 256
+
+typedef struct {
+    uint32_t seq;
+    int64_t created_unix_s;
+    uint32_t uptime_s;
+    char snippet[JOT_HISTORY_SNIPPET_MAX];
+    jot_note_result_t note;
+} jot_history_entry_t;
+
 typedef struct {
     jot_state_t state;
     uint32_t state_rev;
@@ -66,6 +77,12 @@ typedef struct {
     bool notice_is_error;
     uint32_t notice_rev;
 
+    uint32_t history_rev;
+    uint8_t history_count;
+    uint32_t history_busy_seq;
+    bool history_refresh_pending;
+    bool history_keep_pending;
+
     char transcript[JOT_TEXT_MAX];
     jot_note_result_t note;
 } jot_snapshot_t;
@@ -89,6 +106,11 @@ void jot_backend_refresh_note(void);
 void jot_backend_undo_outcome(uint8_t index);
 void jot_backend_keep_note(void);
 void jot_backend_import_sd(void);
+
+size_t jot_backend_get_history(jot_history_entry_t *out, size_t max_entries);
+void jot_backend_refresh_history_note(uint32_t seq);
+void jot_backend_undo_history_outcome(uint32_t seq, uint8_t outcome_idx);
+void jot_backend_keep_history_note(uint32_t seq);
 
 esp_err_t jot_backend_save_token(const char *token);
 esp_err_t jot_backend_clear_token(void);

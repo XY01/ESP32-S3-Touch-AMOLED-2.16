@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <time.h>
 
 #include "audio_session.h"
 #include "esp_heap_caps.h"
@@ -38,6 +39,12 @@ static const char *MEM_TAG = "jot_mem";
 #define JOT_NVS_KEY_PORT          "port"
 #define JOT_NVS_KEY_DEVICE_ID     "dev_id"
 #define JOT_NVS_KEY_AUTO_TS       "auto_ts"
+
+/* Separate NVS namespace so history writes never touch the stored Jot token. */
+#define JOT_HIST_NVS_NAMESPACE    "jot_hist"
+#define JOT_HIST_NVS_KEY_META     "meta"
+#define JOT_HIST_VERSION          1
+#define JOT_MIN_VALID_UNIX_S      1700000000LL
 
 #define JOT_DEFAULT_HOST          "bradsmint-desktop.tailec0914.ts.net"
 #define JOT_DEFAULT_IP            "100.92.148.41"
@@ -76,13 +83,25 @@ typedef enum {
     CMD_KEEP_NOTE,
     CMD_IMPORT_SD,
     CMD_HEALTH_CHECK,
+    CMD_HIST_REFRESH,
+    CMD_HIST_UNDO,
+    CMD_HIST_KEEP,
     CMD_EXIT,
 } jot_cmd_type_t;
 
 typedef struct {
     jot_cmd_type_t type;
     uint8_t index;
+    uint32_t seq;
 } jot_cmd_t;
+
+typedef struct {
+    uint16_t version;
+    uint16_t count;
+    uint16_t head;
+    uint16_t reserved;
+    uint32_t next_seq;
+} jot_hist_meta_t;
 
 static SemaphoreHandle_t s_mutex = NULL;
 static QueueHandle_t s_cmd_queue = NULL;
@@ -92,6 +111,9 @@ static jot_client_t *s_client = NULL;
 
 static jot_config_t s_cfg;
 static jot_snapshot_t *s_snap = NULL;
+static jot_history_entry_t *s_history = NULL;
+static jot_hist_meta_t s_hist_meta = { .version = JOT_HIST_VERSION, .next_seq = 1 };
+static uint32_t s_current_note_seq = 0;
 static uint8_t *s_wav_buf = NULL;
 static size_t s_wav_len = 0;
 static char s_client_ref[JOT_CLIENT_REF_MAX];
@@ -310,6 +332,238 @@ static void free_wav_buffer(void)
     free(s_wav_buf);
     s_wav_buf = NULL;
     s_wav_len = 0;
+}
+
+static void copy_snippet_utf8(const char *src, char *dst, size_t dst_size)
+{
+    if (!dst || dst_size == 0) {
+        return;
+    }
+    dst[0] = '\0';
+    if (!src) {
+        return;
+    }
+    while (*src && isspace((unsigned char)*src)) {
+        ++src;
+    }
+    size_t len = strlen(src);
+    while (len > 0 && isspace((unsigned char)src[len - 1])) {
+        --len;
+    }
+    if (len >= dst_size) {
+        len = dst_size - 1;
+        /* Avoid cutting a multi-byte UTF-8 sequence mid-character. */
+        while (len > 0 && ((unsigned char)src[len] & 0xC0u) == 0x80u) {
+            --len;
+        }
+    }
+    memcpy(dst, src, len);
+    dst[len] = '\0';
+}
+
+static void clear_transient_outcome_flags(jot_note_result_t *note)
+{
+    if (!note) {
+        return;
+    }
+    for (uint8_t i = 0; i < note->outcome_count && i < JOT_MAX_OUTCOMES; ++i) {
+        note->outcomes[i].undo_pending = false;
+    }
+}
+
+static bool ensure_history_alloc(void)
+{
+    if (s_history != NULL) {
+        return true;
+    }
+    s_history = (jot_history_entry_t *)heap_caps_calloc(
+        JOT_HISTORY_MAX, sizeof(jot_history_entry_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!s_history) {
+        s_history = (jot_history_entry_t *)calloc(JOT_HISTORY_MAX, sizeof(jot_history_entry_t));
+    }
+    return s_history != NULL;
+}
+
+static int find_history_slot_locked(uint32_t seq)
+{
+    if (!s_history || seq == 0) {
+        return -1;
+    }
+    for (uint16_t i = 0; i < s_hist_meta.count && i < JOT_HISTORY_MAX; ++i) {
+        if (s_history[i].seq == seq) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+static int find_history_slot_by_note_id_locked(const char *note_id)
+{
+    if (!s_history || !note_id || !note_id[0]) {
+        return -1;
+    }
+    int best_slot = -1;
+    uint32_t best_seq = 0;
+    for (uint16_t i = 0; i < s_hist_meta.count && i < JOT_HISTORY_MAX; ++i) {
+        if (strcmp(s_history[i].note.note_id, note_id) == 0 && s_history[i].seq >= best_seq) {
+            best_seq = s_history[i].seq;
+            best_slot = (int)i;
+        }
+    }
+    return best_slot;
+}
+
+static esp_err_t persist_history_slot(uint16_t slot, const jot_history_entry_t *entry, const jot_hist_meta_t *meta)
+{
+    if (!entry || !meta || slot >= JOT_HISTORY_MAX) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    jot_history_entry_t *clean = (jot_history_entry_t *)heap_caps_malloc(
+        sizeof(jot_history_entry_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!clean) {
+        clean = (jot_history_entry_t *)malloc(sizeof(jot_history_entry_t));
+    }
+    if (!clean) {
+        return ESP_ERR_NO_MEM;
+    }
+    *clean = *entry;
+    clear_transient_outcome_flags(&clean->note);
+
+    nvs_handle_t h = 0;
+    esp_err_t err = nvs_open(JOT_HIST_NVS_NAMESPACE, NVS_READWRITE, &h);
+    if (err == ESP_OK) {
+        char key[8];
+        snprintf(key, sizeof(key), "e%u", (unsigned)slot);
+        err = nvs_set_blob(h, key, clean, sizeof(*clean));
+        if (err == ESP_OK) {
+            err = nvs_set_blob(h, JOT_HIST_NVS_KEY_META, meta, sizeof(*meta));
+        }
+        if (err == ESP_OK) {
+            err = nvs_commit(h);
+        }
+        nvs_close(h);
+    }
+    free(clean);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Failed persisting history slot %u: %s", (unsigned)slot, esp_err_to_name(err));
+    }
+    return err;
+}
+
+static void load_history_from_nvs(void)
+{
+    if (!ensure_history_alloc()) {
+        ESP_LOGW(TAG, "Failed to allocate Jot history buffer");
+        return;
+    }
+
+    jot_hist_meta_t meta = { .version = JOT_HIST_VERSION, .next_seq = 1 };
+    jot_history_entry_t *tmp = (jot_history_entry_t *)heap_caps_calloc(
+        JOT_HISTORY_MAX, sizeof(jot_history_entry_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!tmp) {
+        tmp = (jot_history_entry_t *)calloc(JOT_HISTORY_MAX, sizeof(jot_history_entry_t));
+    }
+    if (!tmp) {
+        return;
+    }
+
+    nvs_handle_t h = 0;
+    if (nvs_open(JOT_HIST_NVS_NAMESPACE, NVS_READONLY, &h) == ESP_OK) {
+        size_t meta_sz = sizeof(meta);
+        if (nvs_get_blob(h, JOT_HIST_NVS_KEY_META, &meta, &meta_sz) != ESP_OK ||
+                meta_sz != sizeof(meta) ||
+                meta.version != JOT_HIST_VERSION ||
+                meta.count > JOT_HISTORY_MAX ||
+                meta.head >= JOT_HISTORY_MAX) {
+            memset(&meta, 0, sizeof(meta));
+            meta.version = JOT_HIST_VERSION;
+            meta.next_seq = 1;
+        } else {
+            uint32_t max_seq = 0;
+            for (uint16_t i = 0; i < meta.count; ++i) {
+                char key[8];
+                snprintf(key, sizeof(key), "e%u", (unsigned)i);
+                size_t esz = sizeof(jot_history_entry_t);
+                if (nvs_get_blob(h, key, &tmp[i], &esz) == ESP_OK && esz == sizeof(jot_history_entry_t)) {
+                    tmp[i].snippet[JOT_HISTORY_SNIPPET_MAX - 1] = '\0';
+                    tmp[i].note.note_id[JOT_ID_MAX - 1] = '\0';
+                    tmp[i].note.status[sizeof(tmp[i].note.status) - 1] = '\0';
+                    if (tmp[i].note.outcome_count > JOT_MAX_OUTCOMES) {
+                        tmp[i].note.outcome_count = JOT_MAX_OUTCOMES;
+                    }
+                    clear_transient_outcome_flags(&tmp[i].note);
+                    if (tmp[i].seq > max_seq) {
+                        max_seq = tmp[i].seq;
+                    }
+                } else {
+                    memset(&tmp[i], 0, sizeof(tmp[i]));
+                }
+            }
+            if (meta.next_seq <= max_seq) {
+                meta.next_seq = max_seq + 1;
+            }
+        }
+        nvs_close(h);
+    }
+
+    lock_state();
+    memcpy(s_history, tmp, JOT_HISTORY_MAX * sizeof(jot_history_entry_t));
+    s_hist_meta = meta;
+    if (s_snap) {
+        s_snap->history_count = (uint8_t)s_hist_meta.count;
+        s_snap->history_rev++;
+    }
+    unlock_state();
+    free(tmp);
+
+    ESP_LOGI(TAG, "History loaded: %u notes", (unsigned)meta.count);
+}
+
+static uint32_t record_history_entry(const char *text, const jot_note_result_t *note)
+{
+    if (!note || !ensure_history_alloc()) {
+        return 0;
+    }
+
+    jot_history_entry_t *entry = (jot_history_entry_t *)heap_caps_calloc(
+        1, sizeof(jot_history_entry_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!entry) {
+        entry = (jot_history_entry_t *)calloc(1, sizeof(jot_history_entry_t));
+    }
+    if (!entry) {
+        return 0;
+    }
+
+    time_t now = time(NULL);
+    entry->created_unix_s = (now > JOT_MIN_VALID_UNIX_S) ? (int64_t)now : 0;
+    entry->uptime_s = (uint32_t)(esp_timer_get_time() / 1000000LL);
+    copy_snippet_utf8(text, entry->snippet, sizeof(entry->snippet));
+    entry->note = *note;
+    clear_transient_outcome_flags(&entry->note);
+
+    uint16_t slot = 0;
+    jot_hist_meta_t meta_copy;
+    lock_state();
+    const uint32_t seq = s_hist_meta.next_seq ? s_hist_meta.next_seq : 1;
+    entry->seq = seq;
+    s_hist_meta.next_seq = seq + 1;
+    if (s_hist_meta.count < JOT_HISTORY_MAX) {
+        slot = s_hist_meta.count++;
+    } else {
+        slot = s_hist_meta.head;
+        s_hist_meta.head = (uint16_t)((s_hist_meta.head + 1) % JOT_HISTORY_MAX);
+    }
+    s_history[slot] = *entry;
+    meta_copy = s_hist_meta;
+    if (s_snap) {
+        s_snap->history_count = (uint8_t)s_hist_meta.count;
+        s_snap->history_rev++;
+    }
+    unlock_state();
+
+    (void)persist_history_slot(slot, entry, &meta_copy);
+    free(entry);
+    return seq;
 }
 
 static void load_config_defaults(jot_config_t *cfg)
@@ -896,14 +1150,20 @@ static void do_send_capture(void)
         s_client, &cfg, text_copy, ref_copy, &s_abort_op_req, progress_cb, NULL,
         &res, &http_status, err_msg, sizeof(err_msg));
     mbedtls_platform_zeroize(&cfg, sizeof(cfg));
-    free(text_copy);
-
     if (err == ESP_OK) {
         free_wav_buffer();
         jot_client_close(s_client);
+        const uint32_t seq = record_history_entry(text_copy, &res);
         lock_state();
         s_snap->note = res;
+        s_current_note_seq = seq;
         set_state_locked(JOT_STATE_ROUTED);
+        unlock_state();
+    } else if (s_abort_op_req) {
+        jot_client_close(s_client);
+        lock_state();
+        post_notice_locked("Cancelled", false);
+        set_state_locked(JOT_STATE_REVIEW);
         unlock_state();
     } else {
         lock_state();
@@ -914,6 +1174,7 @@ static void do_send_capture(void)
         set_state_locked(JOT_STATE_ERROR_CAPTURE);
         unlock_state();
     }
+    free(text_copy);
 }
 
 static void do_refresh_note(void)
@@ -953,6 +1214,35 @@ static void do_refresh_note(void)
         post_notice_locked(err_msg[0] ? err_msg : "Refresh failed", true);
     }
     unlock_state();
+
+    if (err == ESP_OK) {
+        int slot = -1;
+        jot_history_entry_t *persist_copy = NULL;
+        jot_hist_meta_t meta_copy;
+        lock_state();
+        slot = find_history_slot_locked(s_current_note_seq);
+        if (slot < 0) {
+            slot = find_history_slot_by_note_id_locked(note_id);
+        }
+        if (slot >= 0) {
+            bool prev_kept = s_history[slot].note.kept_as_note;
+            s_history[slot].note = res;
+            s_history[slot].note.kept_as_note = prev_kept;
+            clear_transient_outcome_flags(&s_history[slot].note);
+            meta_copy = s_hist_meta;
+            s_snap->history_rev++;
+            persist_copy = (jot_history_entry_t *)heap_caps_malloc(
+                sizeof(jot_history_entry_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+            if (persist_copy) {
+                *persist_copy = s_history[slot];
+            }
+        }
+        unlock_state();
+        if (persist_copy) {
+            (void)persist_history_slot((uint16_t)slot, persist_copy, &meta_copy);
+            free(persist_copy);
+        }
+    }
 }
 
 static void do_undo_outcome(uint8_t idx)
@@ -984,18 +1274,45 @@ static void do_undo_outcome(uint8_t idx)
     mbedtls_platform_zeroize(&cfg, sizeof(cfg));
     jot_client_close(s_client);
 
+    int slot = -1;
+    jot_history_entry_t *persist_copy = NULL;
+    jot_hist_meta_t meta_copy;
     lock_state();
     if (idx < s_snap->note.outcome_count) {
         s_snap->note.outcomes[idx].undo_pending = false;
         if (err == ESP_OK) {
             s_snap->note.outcomes[idx].undone = true;
             post_notice_locked("Undone", false);
+            slot = find_history_slot_locked(s_current_note_seq);
+            if (slot < 0) {
+                slot = find_history_slot_by_note_id_locked(note_id);
+            }
+            if (slot >= 0) {
+                for (uint8_t i = 0; i < s_history[slot].note.outcome_count; ++i) {
+                    if (strcmp(s_history[slot].note.outcomes[i].target_type, target_type) == 0 &&
+                            strcmp(s_history[slot].note.outcomes[i].target_id, target_id) == 0) {
+                        s_history[slot].note.outcomes[i].undone = true;
+                        break;
+                    }
+                }
+                meta_copy = s_hist_meta;
+                s_snap->history_rev++;
+                persist_copy = (jot_history_entry_t *)heap_caps_malloc(
+                    sizeof(jot_history_entry_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+                if (persist_copy) {
+                    *persist_copy = s_history[slot];
+                }
+            }
         } else {
             post_notice_locked(err_msg[0] ? err_msg : "Undo failed", true);
         }
         s_snap->state_rev++;
     }
     unlock_state();
+    if (persist_copy) {
+        (void)persist_history_slot((uint16_t)slot, persist_copy, &meta_copy);
+        free(persist_copy);
+    }
 }
 
 static void do_keep_note(void)
@@ -1022,17 +1339,272 @@ static void do_keep_note(void)
     mbedtls_platform_zeroize(&cfg, sizeof(cfg));
     jot_client_close(s_client);
 
+    int slot = -1;
+    jot_history_entry_t *persist_copy = NULL;
+    jot_hist_meta_t meta_copy;
     lock_state();
     s_snap->keep_note_pending = false;
     if (err == ESP_OK) {
         s_snap->note.kept_as_note = true;
         s_snap->note.still_classifying = false;
         post_notice_locked("Kept as Note", false);
+        slot = find_history_slot_locked(s_current_note_seq);
+        if (slot < 0) {
+            slot = find_history_slot_by_note_id_locked(note_id);
+        }
+        if (slot >= 0) {
+            s_history[slot].note.kept_as_note = true;
+            s_history[slot].note.still_classifying = false;
+            meta_copy = s_hist_meta;
+            s_snap->history_rev++;
+            persist_copy = (jot_history_entry_t *)heap_caps_malloc(
+                sizeof(jot_history_entry_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+            if (persist_copy) {
+                *persist_copy = s_history[slot];
+            }
+        }
     } else {
         post_notice_locked(err_msg[0] ? err_msg : "Keep as Note failed", true);
     }
     s_snap->state_rev++;
     unlock_state();
+    if (persist_copy) {
+        (void)persist_history_slot((uint16_t)slot, persist_copy, &meta_copy);
+        free(persist_copy);
+    }
+}
+
+static bool prepare_history_net(jot_config_t *out_cfg)
+{
+    copy_cfg_snapshot(out_cfg);
+    if (!out_cfg->token[0]) {
+        mbedtls_platform_zeroize(out_cfg, sizeof(*out_cfg));
+        lock_state();
+        post_notice_locked("Jot token required", true);
+        unlock_state();
+        return false;
+    }
+    jot_net_status_t net = {};
+    jot_ts_get_net_status(&net);
+    if (!net.wifi_connected) {
+        mbedtls_platform_zeroize(out_cfg, sizeof(*out_cfg));
+        lock_state();
+        post_notice_locked("Wi-Fi is disconnected", true);
+        unlock_state();
+        return false;
+    }
+    if (out_cfg->auto_ts && !net.ts_enabled) {
+        (void)jot_ts_set_enabled(true);
+    }
+    return true;
+}
+
+static void do_history_refresh(uint32_t seq)
+{
+    jot_config_t cfg;
+    if (!prepare_history_net(&cfg)) {
+        return;
+    }
+
+    char note_id[JOT_ID_MAX] = {};
+    lock_state();
+    int slot = find_history_slot_locked(seq);
+    if (slot >= 0) {
+        strlcpy(note_id, s_history[slot].note.note_id, sizeof(note_id));
+        s_snap->history_busy_seq = seq;
+        s_snap->history_refresh_pending = true;
+        s_snap->history_rev++;
+    }
+    unlock_state();
+
+    if (!note_id[0]) {
+        mbedtls_platform_zeroize(&cfg, sizeof(cfg));
+        lock_state();
+        s_snap->history_refresh_pending = false;
+        s_snap->history_busy_seq = 0;
+        s_snap->history_rev++;
+        unlock_state();
+        return;
+    }
+
+    jot_note_result_t res;
+    memset(&res, 0, sizeof(res));
+    int status = 0;
+    char err_msg[JOT_ERR_MSG_MAX] = {};
+    s_abort_op_req = false;
+    esp_err_t err = jot_client_refresh_note(
+        s_client, &cfg, note_id, &s_abort_op_req, &res, &status, err_msg, sizeof(err_msg));
+    mbedtls_platform_zeroize(&cfg, sizeof(cfg));
+    jot_client_close(s_client);
+
+    jot_history_entry_t *persist_copy = NULL;
+    jot_hist_meta_t meta_copy;
+    lock_state();
+    s_snap->history_refresh_pending = false;
+    s_snap->history_busy_seq = 0;
+    slot = find_history_slot_locked(seq);
+    if (err == ESP_OK && slot >= 0) {
+        res.kept_as_note = s_history[slot].note.kept_as_note;
+        clear_transient_outcome_flags(&res);
+        s_history[slot].note = res;
+        meta_copy = s_hist_meta;
+        persist_copy = (jot_history_entry_t *)heap_caps_malloc(
+            sizeof(jot_history_entry_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (persist_copy) {
+            *persist_copy = s_history[slot];
+        }
+        if (s_snap->note.note_id[0] && strcmp(s_snap->note.note_id, note_id) == 0) {
+            s_snap->note = res;
+            s_snap->state_rev++;
+        }
+        post_notice_locked("Updated note", false);
+    } else if (err != ESP_OK) {
+        post_notice_locked(err_msg[0] ? err_msg : "Refresh failed", true);
+    }
+    s_snap->history_rev++;
+    unlock_state();
+
+    if (persist_copy) {
+        (void)persist_history_slot((uint16_t)slot, persist_copy, &meta_copy);
+        free(persist_copy);
+    }
+}
+
+static void do_history_undo(uint32_t seq, uint8_t idx)
+{
+    jot_config_t cfg;
+    if (!prepare_history_net(&cfg)) {
+        return;
+    }
+
+    char note_id[JOT_ID_MAX] = {};
+    char target_type[24] = {};
+    char target_id[JOT_ID_MAX] = {};
+    lock_state();
+    int slot = find_history_slot_locked(seq);
+    if (slot >= 0 && idx < s_history[slot].note.outcome_count && !s_history[slot].note.outcomes[idx].undone) {
+        strlcpy(note_id, s_history[slot].note.note_id, sizeof(note_id));
+        strlcpy(target_type, s_history[slot].note.outcomes[idx].target_type, sizeof(target_type));
+        strlcpy(target_id, s_history[slot].note.outcomes[idx].target_id, sizeof(target_id));
+        s_history[slot].note.outcomes[idx].undo_pending = true;
+        s_snap->history_rev++;
+    }
+    unlock_state();
+
+    if (!note_id[0]) {
+        mbedtls_platform_zeroize(&cfg, sizeof(cfg));
+        return;
+    }
+
+    int status = 0;
+    char err_msg[JOT_ERR_MSG_MAX] = {};
+    s_abort_op_req = false;
+    esp_err_t err = jot_client_undo_outcome(
+        s_client, &cfg, note_id, target_type, target_id, &s_abort_op_req,
+        &status, err_msg, sizeof(err_msg));
+    mbedtls_platform_zeroize(&cfg, sizeof(cfg));
+    jot_client_close(s_client);
+
+    jot_history_entry_t *persist_copy = NULL;
+    jot_hist_meta_t meta_copy;
+    lock_state();
+    slot = find_history_slot_locked(seq);
+    if (slot >= 0 && idx < s_history[slot].note.outcome_count) {
+        s_history[slot].note.outcomes[idx].undo_pending = false;
+        if (err == ESP_OK) {
+            s_history[slot].note.outcomes[idx].undone = true;
+            meta_copy = s_hist_meta;
+            persist_copy = (jot_history_entry_t *)heap_caps_malloc(
+                sizeof(jot_history_entry_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+            if (persist_copy) {
+                *persist_copy = s_history[slot];
+            }
+            if (s_snap->note.note_id[0] && strcmp(s_snap->note.note_id, note_id) == 0) {
+                for (uint8_t i = 0; i < s_snap->note.outcome_count; ++i) {
+                    if (strcmp(s_snap->note.outcomes[i].target_type, target_type) == 0 &&
+                            strcmp(s_snap->note.outcomes[i].target_id, target_id) == 0) {
+                        s_snap->note.outcomes[i].undone = true;
+                        break;
+                    }
+                }
+                s_snap->state_rev++;
+            }
+            post_notice_locked("Undone", false);
+        } else {
+            post_notice_locked(err_msg[0] ? err_msg : "Undo failed", true);
+        }
+        s_snap->history_rev++;
+    }
+    unlock_state();
+
+    if (persist_copy) {
+        (void)persist_history_slot((uint16_t)slot, persist_copy, &meta_copy);
+        free(persist_copy);
+    }
+}
+
+static void do_history_keep(uint32_t seq)
+{
+    jot_config_t cfg;
+    if (!prepare_history_net(&cfg)) {
+        return;
+    }
+
+    char note_id[JOT_ID_MAX] = {};
+    lock_state();
+    int slot = find_history_slot_locked(seq);
+    if (slot >= 0 && s_history[slot].note.note_id[0] && !s_history[slot].note.kept_as_note) {
+        strlcpy(note_id, s_history[slot].note.note_id, sizeof(note_id));
+        s_snap->history_busy_seq = seq;
+        s_snap->history_keep_pending = true;
+        s_snap->history_rev++;
+    }
+    unlock_state();
+
+    if (!note_id[0]) {
+        mbedtls_platform_zeroize(&cfg, sizeof(cfg));
+        return;
+    }
+
+    int status = 0;
+    char err_msg[JOT_ERR_MSG_MAX] = {};
+    s_abort_op_req = false;
+    esp_err_t err = jot_client_keep_note(
+        s_client, &cfg, note_id, &s_abort_op_req, &status, err_msg, sizeof(err_msg));
+    mbedtls_platform_zeroize(&cfg, sizeof(cfg));
+    jot_client_close(s_client);
+
+    jot_history_entry_t *persist_copy = NULL;
+    jot_hist_meta_t meta_copy;
+    lock_state();
+    s_snap->history_keep_pending = false;
+    s_snap->history_busy_seq = 0;
+    slot = find_history_slot_locked(seq);
+    if (err == ESP_OK && slot >= 0) {
+        s_history[slot].note.kept_as_note = true;
+        s_history[slot].note.still_classifying = false;
+        meta_copy = s_hist_meta;
+        persist_copy = (jot_history_entry_t *)heap_caps_malloc(
+            sizeof(jot_history_entry_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (persist_copy) {
+            *persist_copy = s_history[slot];
+        }
+        if (s_snap->note.note_id[0] && strcmp(s_snap->note.note_id, note_id) == 0) {
+            s_snap->note.kept_as_note = true;
+            s_snap->note.still_classifying = false;
+            s_snap->state_rev++;
+        }
+        post_notice_locked("Kept as Note", false);
+    } else if (err != ESP_OK) {
+        post_notice_locked(err_msg[0] ? err_msg : "Keep as Note failed", true);
+    }
+    s_snap->history_rev++;
+    unlock_state();
+
+    if (persist_copy) {
+        (void)persist_history_slot((uint16_t)slot, persist_copy, &meta_copy);
+        free(persist_copy);
+    }
 }
 
 static void jot_worker_task(void *arg)
@@ -1048,6 +1620,7 @@ static void jot_worker_task(void *arg)
         switch (cmd.type) {
         case CMD_AUTO_INIT:
             load_config_from_nvs();
+            load_history_from_nvs();
             if (!s_cfg.token[0]) {
                 (void)do_import_from_sd(true);
             }
@@ -1086,6 +1659,15 @@ static void jot_worker_task(void *arg)
             (void)jot_backend_run_health_check(&health);
             break;
         }
+        case CMD_HIST_REFRESH:
+            do_history_refresh(cmd.seq);
+            break;
+        case CMD_HIST_UNDO:
+            do_history_undo(cmd.seq, cmd.index);
+            break;
+        case CMD_HIST_KEEP:
+            do_history_keep(cmd.seq);
+            break;
         default:
             break;
         }
@@ -1104,7 +1686,16 @@ static void enqueue_cmd(jot_cmd_type_t type, uint8_t index)
     if (!s_cmd_queue) {
         return;
     }
-    jot_cmd_t cmd = { .type = type, .index = index };
+    jot_cmd_t cmd = { .type = type, .index = index, .seq = 0 };
+    (void)xQueueSend(s_cmd_queue, &cmd, 0);
+}
+
+static void enqueue_hist_cmd(jot_cmd_type_t type, uint32_t seq, uint8_t index)
+{
+    if (!s_cmd_queue || seq == 0) {
+        return;
+    }
+    jot_cmd_t cmd = { .type = type, .index = index, .seq = seq };
     (void)xQueueSend(s_cmd_queue, &cmd, 0);
 }
 
@@ -1178,13 +1769,18 @@ void jot_backend_stop(void)
     if (s_worker_task) {
         s_cancel_record_req = true;
         s_abort_op_req = true;
-        jot_cmd_t exit_cmd = { .type = CMD_EXIT, .index = 0 };
+        jot_cmd_t exit_cmd = { .type = CMD_EXIT, .index = 0, .seq = 0 };
         (void)xQueueSend(s_cmd_queue, &exit_cmd, pdMS_TO_TICKS(100));
         (void)xEventGroupWaitBits(s_events, JOT_WORKER_DONE_BIT, pdTRUE, pdFALSE, pdMS_TO_TICKS(4000));
     }
     jot_client_destroy(s_client);
     s_client = NULL;
     free_wav_buffer();
+    lock_state();
+    free(s_history);
+    s_history = NULL;
+    s_current_note_seq = 0;
+    unlock_state();
     s_client_ref[0] = '\0';
 }
 
@@ -1245,6 +1841,7 @@ void jot_backend_discard_to_idle(void)
     s_snap->error_is_auth = false;
     s_snap->error_is_wifi = false;
     s_snap->last_http_status = 0;
+    s_current_note_seq = 0;
     set_state_locked(s_cfg.token[0] ? JOT_STATE_IDLE : JOT_STATE_SETUP_NEEDED);
     unlock_state();
 }
@@ -1290,6 +1887,52 @@ void jot_backend_keep_note(void)
 void jot_backend_import_sd(void)
 {
     enqueue_cmd(CMD_IMPORT_SD, 0);
+}
+
+size_t jot_backend_get_history(jot_history_entry_t *out, size_t max_entries)
+{
+    if (!out || max_entries == 0) {
+        return 0;
+    }
+    size_t n = 0;
+    lock_state();
+    if (s_history) {
+        const size_t total = (s_hist_meta.count <= JOT_HISTORY_MAX) ? s_hist_meta.count : JOT_HISTORY_MAX;
+        for (size_t i = 0; i < total && n < max_entries; ++i) {
+            if (s_history[i].seq == 0) {
+                continue;
+            }
+            out[n++] = s_history[i];
+        }
+    }
+    unlock_state();
+
+    /* Sort newest first (highest seq first); max 12 items so insertion sort is trivial. */
+    for (size_t i = 1; i < n; ++i) {
+        jot_history_entry_t key = out[i];
+        size_t j = i;
+        while (j > 0 && out[j - 1].seq < key.seq) {
+            out[j] = out[j - 1];
+            --j;
+        }
+        out[j] = key;
+    }
+    return n;
+}
+
+void jot_backend_refresh_history_note(uint32_t seq)
+{
+    enqueue_hist_cmd(CMD_HIST_REFRESH, seq, 0);
+}
+
+void jot_backend_undo_history_outcome(uint32_t seq, uint8_t outcome_idx)
+{
+    enqueue_hist_cmd(CMD_HIST_UNDO, seq, outcome_idx);
+}
+
+void jot_backend_keep_history_note(uint32_t seq)
+{
+    enqueue_hist_cmd(CMD_HIST_KEEP, seq, 0);
 }
 
 esp_err_t jot_backend_save_token(const char *token)

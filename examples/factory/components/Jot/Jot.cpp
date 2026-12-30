@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 
 #include "app_fonts.h"
 #include "esp_heap_caps.h"
@@ -57,6 +58,105 @@ void format_elapsed(uint32_t ms, char *out, size_t out_size)
              static_cast<unsigned long>(tenths));
 }
 
+void format_history_time(const jot_history_entry_t &entry, char *out, size_t out_size)
+{
+    if (entry.created_unix_s > 1700000000LL) {
+        const time_t t = static_cast<time_t>(entry.created_unix_s);
+        struct tm tm_buf = {};
+        if (localtime_r(&t, &tm_buf) != nullptr) {
+            strftime(out, out_size, "%b %d %H:%M", &tm_buf);
+            return;
+        }
+    }
+    snprintf(out, out_size, "Note #%lu", static_cast<unsigned long>(entry.seq));
+}
+
+void format_note_status_pill(const jot_note_result_t &note, char *out, size_t out_size,
+                             uint32_t *out_bg, uint32_t *out_fg)
+{
+    if (note.kept_as_note) {
+        strlcpy(out, "Kept as Note", out_size);
+        *out_bg = 0x16293B;
+        *out_fg = COL_CYAN;
+    } else if (note.still_classifying) {
+        strlcpy(out, "Classifying", out_size);
+        *out_bg = 0x342815;
+        *out_fg = COL_AMBER;
+    } else if (note.routing_failed) {
+        strlcpy(out, "Routing failed", out_size);
+        *out_bg = 0x342815;
+        *out_fg = COL_AMBER;
+    } else if (note.outcome_count == 0) {
+        strlcpy(out, "Kept as Note", out_size);
+        *out_bg = 0x16293B;
+        *out_fg = COL_CYAN;
+    } else {
+        uint8_t active = 0;
+        for (uint8_t i = 0; i < note.outcome_count; ++i) {
+            if (!note.outcomes[i].undone) {
+                ++active;
+            }
+        }
+        if (active == 0) {
+            strlcpy(out, "All undone", out_size);
+            *out_bg = 0x262C36;
+            *out_fg = COL_MUTED;
+        } else {
+            snprintf(out, out_size, "Routed (%u%s)",
+                     static_cast<unsigned>(note.outcome_count),
+                     note.extra_outcome_count ? "+" : "");
+            *out_bg = 0x163125;
+            *out_fg = COL_GREEN;
+        }
+    }
+}
+
+void format_outcome_summary(const jot_note_result_t &note, char *out, size_t out_size)
+{
+    if (note.kept_as_note || note.outcome_count == 0) {
+        if (note.still_classifying) {
+            strlcpy(out, "Tap to refresh routing status", out_size);
+        } else if (note.routing_failed) {
+            strlcpy(out, "Saved in Notes (routing failed)", out_size);
+        } else {
+            strlcpy(out, "Saved in Notes", out_size);
+        }
+        return;
+    }
+
+    const jot_outcome_t &first = note.outcomes[0];
+    const char *kind = "ITEM";
+    if (strcmp(first.target_type, "task") == 0) {
+        kind = "TASK";
+    } else if (strcmp(first.target_type, "list_entry") == 0) {
+        kind = "LIST";
+    } else if (strcmp(first.target_type, "event") == 0) {
+        kind = "EVENT";
+    }
+
+    uint8_t undone_cnt = 0;
+    for (uint8_t i = 0; i < note.outcome_count; ++i) {
+        if (note.outcomes[i].undone) {
+            ++undone_cnt;
+        }
+    }
+    const unsigned extra = static_cast<unsigned>((note.outcome_count - 1) + note.extra_outcome_count);
+    if (undone_cnt > 0 && note.outcome_count > 1) {
+        snprintf(out, out_size, "%s: %s (+%u, %u undone)",
+                 kind, first.title[0] ? first.title : "(untitled)",
+                 extra, static_cast<unsigned>(undone_cnt));
+    } else if (undone_cnt == note.outcome_count) {
+        snprintf(out, out_size, "%s: %s (undone)",
+                 kind, first.title[0] ? first.title : "(untitled)");
+    } else if (extra > 0) {
+        snprintf(out, out_size, "%s: %s (+%u more)",
+                 kind, first.title[0] ? first.title : "(untitled)", extra);
+    } else {
+        snprintf(out, out_size, "%s: %s",
+                 kind, first.title[0] ? first.title : "(untitled)");
+    }
+}
+
 void configure_ascii_keyboard(lv_obj_t *keyboard)
 {
     static constexpr const char *lower[] = {
@@ -94,6 +194,8 @@ void configure_ascii_keyboard(lv_obj_t *keyboard)
         action, key, key, key, key, key, key, key, key, LV_BUTTONMATRIX_CTRL_WIDTH_1,
         action, action, action, space, action, submit
     };
+    static_assert(sizeof(lower) == sizeof(upper) && sizeof(lower) == sizeof(symbols));
+    static_assert(sizeof(lower) / sizeof(*lower) == sizeof(controls) / sizeof(*controls) + 5);
     lv_keyboard_set_map(keyboard, LV_KEYBOARD_MODE_TEXT_LOWER, lower, controls);
     lv_keyboard_set_map(keyboard, LV_KEYBOARD_MODE_TEXT_UPPER, upper, controls);
     lv_keyboard_set_map(keyboard, LV_KEYBOARD_MODE_SPECIAL, symbols, controls);
@@ -219,9 +321,37 @@ bool Jot::back(void)
         hideConfigSheet();
         return true;
     }
-    if (_snap != nullptr && _snap->state == JOT_STATE_ERROR_CAPTURE) {
-        jot_backend_back_to_review();
+    if (_recent_overlay != nullptr) {
+        if (_recent_selected_seq != 0) {
+            _recent_selected_seq = 0;
+            _recent_dirty = true;
+        } else {
+            hideRecentView();
+        }
         return true;
+    }
+    if (_snap != nullptr) {
+        switch (_snap->state) {
+        case JOT_STATE_RECORDING:
+            jot_backend_record_cancel();
+            return true;
+        case JOT_STATE_TRANSCRIBING:
+        case JOT_STATE_SENDING_ROUTING:
+            jot_backend_cancel_op();
+            return true;
+        case JOT_STATE_ERROR_CAPTURE:
+            jot_backend_back_to_review();
+            return true;
+        case JOT_STATE_ERROR_TRANSCRIBE:
+        case JOT_STATE_REVIEW:
+        case JOT_STATE_ROUTED:
+            jot_backend_discard_to_idle();
+            return true;
+        case JOT_STATE_SETUP_NEEDED:
+        case JOT_STATE_IDLE:
+        default:
+            break;
+        }
     }
     notifyCoreClosed();
     return true;
@@ -261,35 +391,47 @@ void Jot::createUi(void)
     lv_obj_set_style_border_color(header, lv_color_hex(0x1D2635), LV_PART_MAIN);
     lv_obj_clear_flag(header, LV_OBJ_FLAG_SCROLLABLE);
 
+    _back_btn = make_btn(
+        header, 40, 40, COL_CARD, COL_BORDER, LV_SYMBOL_LEFT,
+        COL_TEXT, &lv_font_montserrat_18, header_back_cb, this);
+    lv_obj_set_pos(_back_btn, 8, 8);
+    lv_obj_set_ext_click_area(_back_btn, 4);
+
     lv_obj_t *title = lv_label_create(header);
     lv_label_set_text(title, "Jot");
     lv_obj_set_style_text_font(title, &lv_font_montserrat_22, LV_PART_MAIN);
     lv_obj_set_style_text_color(title, lv_color_hex(COL_TEXT), LV_PART_MAIN);
-    lv_obj_align(title, LV_ALIGN_LEFT_MID, 16, 0);
+    lv_obj_align(title, LV_ALIGN_LEFT_MID, 54, 0);
 
     lv_obj_t *badge = lv_obj_create(header);
     lv_obj_remove_style_all(badge);
-    lv_obj_set_size(badge, 54, 24);
-    lv_obj_set_style_radius(badge, 8, LV_PART_MAIN);
+    lv_obj_set_size(badge, 46, 22);
+    lv_obj_set_style_radius(badge, 7, LV_PART_MAIN);
     lv_obj_set_style_bg_color(badge, lv_color_hex(0x1A2433), LV_PART_MAIN);
     lv_obj_set_style_bg_opa(badge, LV_OPA_COVER, LV_PART_MAIN);
-    lv_obj_align(badge, LV_ALIGN_LEFT_MID, 64, 1);
+    lv_obj_align(badge, LV_ALIGN_LEFT_MID, 96, 1);
     lv_obj_t *badge_lbl = lv_label_create(badge);
     lv_label_set_text(badge_lbl, "brad");
     lv_obj_set_style_text_font(badge_lbl, &lv_font_montserrat_14, LV_PART_MAIN);
     lv_obj_set_style_text_color(badge_lbl, lv_color_hex(COL_MUTED), LV_PART_MAIN);
     lv_obj_center(badge_lbl);
 
+    _recent_btn = make_btn(
+        header, 88, 36, COL_CARD, COL_BORDER, "Recent",
+        COL_TEXT, &lv_font_montserrat_14, recent_btn_cb, this);
+    lv_obj_set_pos(_recent_btn, 192, 10);
+    _recent_btn_label = lv_obj_get_child(_recent_btn, 0);
+
     _ts_pill = lv_button_create(header);
-    lv_obj_set_size(_ts_pill, 164, 34);
-    lv_obj_align(_ts_pill, LV_ALIGN_RIGHT_MID, -62, 0);
-    lv_obj_set_style_radius(_ts_pill, 17, LV_PART_MAIN);
+    lv_obj_set_size(_ts_pill, 136, 36);
+    lv_obj_set_pos(_ts_pill, 288, 10);
+    lv_obj_set_style_radius(_ts_pill, 18, LV_PART_MAIN);
     lv_obj_set_style_bg_color(_ts_pill, lv_color_hex(COL_CARD), LV_PART_MAIN);
     lv_obj_set_style_bg_opa(_ts_pill, LV_OPA_COVER, LV_PART_MAIN);
     lv_obj_set_style_border_width(_ts_pill, 1, LV_PART_MAIN);
     lv_obj_set_style_border_color(_ts_pill, lv_color_hex(COL_BORDER), LV_PART_MAIN);
     lv_obj_set_style_shadow_width(_ts_pill, 0, LV_PART_MAIN);
-    lv_obj_set_style_pad_hor(_ts_pill, 10, LV_PART_MAIN);
+    lv_obj_set_style_pad_hor(_ts_pill, 8, LV_PART_MAIN);
     lv_obj_set_flex_flow(_ts_pill, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(_ts_pill, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_style_pad_column(_ts_pill, 6, LV_PART_MAIN);
@@ -309,9 +451,10 @@ void Jot::createUi(void)
     lv_obj_set_style_text_color(_ts_label, lv_color_hex(COL_TEXT), LV_PART_MAIN);
 
     _gear_btn = make_btn(
-        header, 44, 44, COL_CARD, COL_BORDER, LV_SYMBOL_SETTINGS,
+        header, 40, 40, COL_CARD, COL_BORDER, LV_SYMBOL_SETTINGS,
         COL_TEXT, &lv_font_montserrat_20, gear_btn_cb, this);
-    lv_obj_align(_gear_btn, LV_ALIGN_RIGHT_MID, -10, 0);
+    lv_obj_set_pos(_gear_btn, 432, 8);
+    lv_obj_set_ext_click_area(_gear_btn, 4);
 
     /* Active content area (y = 56..458, reserving bottom 22px for home swipe gesture) */
     _content = lv_obj_create(_root);
@@ -360,6 +503,15 @@ void Jot::destroyUi(void)
     _kb = nullptr;
     _kb_mode = KbMode::None;
 
+    _recent_overlay = nullptr;
+    _recent_content = nullptr;
+    free(_recent_entries);
+    _recent_entries = nullptr;
+    _recent_entry_count = 0;
+    _recent_selected_seq = 0;
+    _recent_dirty = false;
+    _last_recent_btn_count = 255;
+
     _cfg_overlay = nullptr;
     _cfg_ts_switch = nullptr;
     _cfg_ts_val = nullptr;
@@ -383,6 +535,9 @@ void Jot::destroyUi(void)
         lv_obj_del(_root);
         _root = nullptr;
     }
+    _back_btn = nullptr;
+    _recent_btn = nullptr;
+    _recent_btn_label = nullptr;
     _ts_pill = nullptr;
     _ts_dot = nullptr;
     _ts_label = nullptr;
@@ -506,6 +661,21 @@ void Jot::rebuildView(const jot_snapshot_t &snap)
     case JOT_STATE_ROUTED:
         buildRoutedView(_view_container, snap);
         break;
+    }
+
+    if (_gear_btn != nullptr) {
+        if (snap.state == JOT_STATE_RECORDING) {
+            lv_obj_add_state(_gear_btn, LV_STATE_DISABLED);
+        } else {
+            lv_obj_clear_state(_gear_btn, LV_STATE_DISABLED);
+        }
+    }
+    if (_recent_btn != nullptr) {
+        if (snap.state == JOT_STATE_RECORDING) {
+            lv_obj_add_state(_recent_btn, LV_STATE_DISABLED);
+        } else {
+            lv_obj_clear_state(_recent_btn, LV_STATE_DISABLED);
+        }
     }
 
     _rendered_once = true;
@@ -752,7 +922,7 @@ void Jot::buildProgressView(lv_obj_t *parent, bool is_transcribing, const jot_sn
 
     lv_obj_t *spin = lv_spinner_create(parent);
     lv_obj_set_size(spin, 60, 60);
-    lv_obj_align(spin, LV_ALIGN_TOP_MID, 0, is_transcribing ? 90 : 108);
+    lv_obj_align(spin, LV_ALIGN_TOP_MID, 0, is_transcribing ? 90 : 94);
     lv_obj_set_style_arc_width(spin, 5, LV_PART_MAIN);
     lv_obj_set_style_arc_width(spin, 5, LV_PART_INDICATOR);
     lv_obj_set_style_arc_color(spin, lv_color_hex(0x263144), LV_PART_MAIN);
@@ -764,7 +934,7 @@ void Jot::buildProgressView(lv_obj_t *parent, bool is_transcribing, const jot_sn
     lv_obj_set_style_text_align(_stage_label, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
     lv_obj_set_style_text_font(_stage_label, &lv_font_montserrat_22, LV_PART_MAIN);
     lv_obj_set_style_text_color(_stage_label, lv_color_hex(COL_TEXT), LV_PART_MAIN);
-    lv_obj_align(_stage_label, LV_ALIGN_TOP_MID, 0, is_transcribing ? 174 : 192);
+    lv_obj_align(_stage_label, LV_ALIGN_TOP_MID, 0, 174);
 
     if (is_transcribing) {
         _progress_bar = lv_bar_create(parent);
@@ -776,19 +946,19 @@ void Jot::buildProgressView(lv_obj_t *parent, bool is_transcribing, const jot_sn
         lv_obj_set_style_radius(_progress_bar, LV_RADIUS_CIRCLE, LV_PART_INDICATOR);
         lv_obj_set_style_bg_color(_progress_bar, lv_color_hex(0x222D3D), LV_PART_MAIN);
         lv_obj_set_style_bg_color(_progress_bar, lv_color_hex(COL_CYAN), LV_PART_INDICATOR);
-
-        lv_obj_t *cancel = make_btn(
-            parent, 168, 48, COL_BTN, COL_BORDER, "Cancel",
-            COL_TEXT, &lv_font_montserrat_18, cancel_op_cb, this);
-        lv_obj_align(cancel, LV_ALIGN_TOP_MID, 0, 290);
     }
+
+    lv_obj_t *cancel = make_btn(
+        parent, 168, 48, COL_BTN, COL_BORDER, "Cancel",
+        COL_TEXT, &lv_font_montserrat_18, cancel_op_cb, this);
+    lv_obj_align(cancel, LV_ALIGN_TOP_MID, 0, 290);
 
     _stage_elapsed_label = lv_label_create(parent);
     lv_label_set_text(_stage_elapsed_label, "");
     lv_obj_set_style_text_font(_stage_elapsed_label, &lv_font_montserrat_14, LV_PART_MAIN);
     lv_obj_set_style_text_color(
         _stage_elapsed_label, lv_color_hex(COL_DIM), LV_PART_MAIN);
-    lv_obj_align(_stage_elapsed_label, LV_ALIGN_TOP_MID, 0, is_transcribing ? 240 : 236);
+    lv_obj_align(_stage_elapsed_label, LV_ALIGN_TOP_MID, 0, is_transcribing ? 240 : 212);
 }
 
 void Jot::buildErrorView(lv_obj_t *parent, bool is_transcribe, const jot_snapshot_t &snap)
@@ -1098,6 +1268,19 @@ void Jot::updateLiveWidgets(const jot_snapshot_t &snap)
 {
     const uint32_t now = lv_tick_get();
 
+    if (_recent_btn_label != nullptr && snap.history_count != _last_recent_btn_count) {
+        _last_recent_btn_count = snap.history_count;
+        char rbuf[20];
+        if (snap.history_count > 0) {
+            snprintf(rbuf, sizeof(rbuf), "Recent %u", static_cast<unsigned>(snap.history_count));
+            lv_obj_set_style_text_color(_recent_btn_label, lv_color_hex(COL_CYAN), LV_PART_MAIN);
+        } else {
+            strlcpy(rbuf, "Recent", sizeof(rbuf));
+            lv_obj_set_style_text_color(_recent_btn_label, lv_color_hex(COL_MUTED), LV_PART_MAIN);
+        }
+        lv_label_set_text(_recent_btn_label, rbuf);
+    }
+
     if (snap.state == JOT_STATE_IDLE && _idle_health_dot != nullptr && _idle_health_label != nullptr) {
         uint32_t dot_col = COL_DIM;
         char htxt[96];
@@ -1189,6 +1372,7 @@ void Jot::showConfigSheet(void)
     lv_obj_set_style_bg_opa(_cfg_overlay, LV_OPA_90, LV_PART_MAIN);
     lv_obj_add_flag(_cfg_overlay, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_clear_flag(_cfg_overlay, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_event_cb(_cfg_overlay, cfg_backdrop_cb, LV_EVENT_CLICKED, this);
 
     lv_obj_t *sheet = lv_obj_create(_cfg_overlay);
     lv_obj_remove_style_all(sheet);
@@ -1199,6 +1383,7 @@ void Jot::showConfigSheet(void)
     lv_obj_set_style_bg_opa(sheet, LV_OPA_COVER, LV_PART_MAIN);
     lv_obj_set_style_border_width(sheet, 1, LV_PART_MAIN);
     lv_obj_set_style_border_color(sheet, lv_color_hex(COL_BORDER), LV_PART_MAIN);
+    lv_obj_add_flag(sheet, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_clear_flag(sheet, LV_OBJ_FLAG_SCROLLABLE);
 
     lv_obj_t *t = lv_label_create(sheet);
@@ -1208,9 +1393,10 @@ void Jot::showConfigSheet(void)
     lv_obj_set_pos(t, 18, 16);
 
     lv_obj_t *close_btn = make_btn(
-        sheet, 44, 38, COL_BTN, COL_BORDER, LV_SYMBOL_CLOSE,
+        sheet, 44, 44, COL_BTN, COL_BORDER, LV_SYMBOL_CLOSE,
         COL_TEXT, &lv_font_montserrat_16, cfg_close_cb, this);
-    lv_obj_set_pos(close_btn, 396, 10);
+    lv_obj_set_pos(close_btn, 396, 8);
+    lv_obj_set_ext_click_area(close_btn, 4);
 
     /* Tailscale toggle row */
     lv_obj_t *ts_row = lv_obj_create(sheet);
@@ -1379,7 +1565,16 @@ void Jot::hideConfigSheet(void)
 {
     if (_cfg_overlay != nullptr) {
         lv_obj_del(_cfg_overlay);
-        _cfg_overlay = nullptr;
+        _recent_overlay = nullptr;
+    _recent_content = nullptr;
+    free(_recent_entries);
+    _recent_entries = nullptr;
+    _recent_entry_count = 0;
+    _recent_selected_seq = 0;
+    _recent_dirty = false;
+    _last_recent_btn_count = 255;
+
+    _cfg_overlay = nullptr;
         _cfg_ts_switch = nullptr;
         _cfg_ts_val = nullptr;
         _cfg_health_val = nullptr;
@@ -1387,6 +1582,427 @@ void Jot::hideConfigSheet(void)
         _cfg_server_val = nullptr;
         _cfg_clear_btn = nullptr;
         _cfg_clear_label = nullptr;
+    }
+}
+
+void Jot::showRecentView(void)
+{
+    if (_root == nullptr) {
+        return;
+    }
+    if (_recent_overlay != nullptr) {
+        _recent_dirty = true;
+        lv_obj_move_foreground(_recent_overlay);
+        if (_notice_banner != nullptr && !lv_obj_has_flag(_notice_banner, LV_OBJ_FLAG_HIDDEN)) {
+            lv_obj_move_foreground(_notice_banner);
+        }
+        return;
+    }
+    if (_recent_entries == nullptr) {
+        _recent_entries = static_cast<jot_history_entry_t *>(
+            heap_caps_calloc(JOT_HISTORY_MAX, sizeof(jot_history_entry_t),
+                             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (_recent_entries == nullptr) {
+            _recent_entries = static_cast<jot_history_entry_t *>(
+                calloc(JOT_HISTORY_MAX, sizeof(jot_history_entry_t)));
+        }
+    }
+    if (_recent_entries == nullptr) {
+        return;
+    }
+
+    _recent_selected_seq = 0;
+    _recent_dirty = false;
+
+    _recent_overlay = lv_obj_create(_root);
+    lv_obj_remove_style_all(_recent_overlay);
+    lv_obj_set_size(_recent_overlay, 480, 480);
+    lv_obj_set_style_bg_color(_recent_overlay, lv_color_hex(COL_BG), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(_recent_overlay, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_add_flag(_recent_overlay, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_clear_flag(_recent_overlay, LV_OBJ_FLAG_SCROLLABLE);
+
+    _recent_content = lv_obj_create(_recent_overlay);
+    lv_obj_remove_style_all(_recent_content);
+    lv_obj_set_size(_recent_content, 480, 458);
+    lv_obj_set_pos(_recent_content, 0, 0);
+    lv_obj_clear_flag(_recent_content, LV_OBJ_FLAG_SCROLLABLE);
+
+    refreshRecentView();
+    if (_notice_banner != nullptr && !lv_obj_has_flag(_notice_banner, LV_OBJ_FLAG_HIDDEN)) {
+        lv_obj_move_foreground(_notice_banner);
+    }
+}
+
+void Jot::hideRecentView(void)
+{
+    if (_recent_overlay != nullptr) {
+        lv_obj_t *old = _recent_overlay;
+        _recent_overlay = nullptr;
+        _recent_content = nullptr;
+        lv_obj_add_flag(old, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_delete_async(old);
+    }
+    free(_recent_entries);
+    _recent_entries = nullptr;
+    _recent_entry_count = 0;
+    _recent_selected_seq = 0;
+    _recent_dirty = false;
+}
+
+void Jot::refreshRecentView(void)
+{
+    if (_recent_overlay == nullptr || _recent_content == nullptr || _recent_entries == nullptr) {
+        return;
+    }
+    _recent_dirty = false;
+    _recent_entry_count = jot_backend_get_history(_recent_entries, JOT_HISTORY_MAX);
+    if (_snap != nullptr) {
+        _rendered_history_rev = _snap->history_rev;
+    }
+
+    lv_obj_clean(_recent_content);
+
+    if (_recent_selected_seq != 0) {
+        for (size_t i = 0; i < _recent_entry_count; ++i) {
+            if (_recent_entries[i].seq == _recent_selected_seq) {
+                buildRecentDetail(_recent_content, _recent_entries[i]);
+                return;
+            }
+        }
+        _recent_selected_seq = 0;
+    }
+    buildRecentList(_recent_content);
+}
+
+void Jot::buildRecentList(lv_obj_t *parent)
+{
+    lv_obj_t *hdr = lv_obj_create(parent);
+    lv_obj_remove_style_all(hdr);
+    lv_obj_set_size(hdr, 480, 56);
+    lv_obj_set_pos(hdr, 0, 0);
+    lv_obj_set_style_bg_color(hdr, lv_color_hex(0x0C1119), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(hdr, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_border_side(hdr, LV_BORDER_SIDE_BOTTOM, LV_PART_MAIN);
+    lv_obj_set_style_border_width(hdr, 1, LV_PART_MAIN);
+    lv_obj_set_style_border_color(hdr, lv_color_hex(0x1D2635), LV_PART_MAIN);
+    lv_obj_clear_flag(hdr, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *back_btn = make_btn(
+        hdr, 92, 40, COL_BTN, COL_BORDER, LV_SYMBOL_LEFT " Back",
+        COL_TEXT, &lv_font_montserrat_16, recent_back_cb, this);
+    lv_obj_set_pos(back_btn, 12, 8);
+    lv_obj_set_ext_click_area(back_btn, 4);
+
+    char tbuf[40];
+    if (_recent_entry_count > 0) {
+        snprintf(tbuf, sizeof(tbuf), "Recent Notes (%u)", static_cast<unsigned>(_recent_entry_count));
+    } else {
+        strlcpy(tbuf, "Recent Notes", sizeof(tbuf));
+    }
+    lv_obj_t *title = lv_label_create(hdr);
+    lv_label_set_text(title, tbuf);
+    lv_obj_set_style_text_font(title, &lv_font_montserrat_18, LV_PART_MAIN);
+    lv_obj_set_style_text_color(title, lv_color_hex(COL_TEXT), LV_PART_MAIN);
+    lv_obj_align(title, LV_ALIGN_CENTER, 30, 0);
+
+    if (_recent_entry_count == 0) {
+        lv_obj_t *empty = lv_obj_create(parent);
+        lv_obj_remove_style_all(empty);
+        lv_obj_set_size(empty, 456, 180);
+        lv_obj_set_pos(empty, 12, 118);
+        lv_obj_set_style_radius(empty, 18, LV_PART_MAIN);
+        lv_obj_set_style_bg_color(empty, lv_color_hex(COL_CARD), LV_PART_MAIN);
+        lv_obj_set_style_bg_opa(empty, LV_OPA_COVER, LV_PART_MAIN);
+        lv_obj_set_style_border_width(empty, 1, LV_PART_MAIN);
+        lv_obj_set_style_border_color(empty, lv_color_hex(COL_BORDER), LV_PART_MAIN);
+        lv_obj_clear_flag(empty, LV_OBJ_FLAG_SCROLLABLE);
+
+        lv_obj_t *et = lv_label_create(empty);
+        lv_label_set_text(et, "No recent notes yet");
+        lv_obj_set_style_text_font(et, &lv_font_montserrat_20, LV_PART_MAIN);
+        lv_obj_set_style_text_color(et, lv_color_hex(COL_TEXT), LV_PART_MAIN);
+        lv_obj_align(et, LV_ALIGN_TOP_MID, 0, 52);
+
+        lv_obj_t *ed = lv_label_create(empty);
+        lv_label_set_text(ed, "Notes recorded and routed from this\ndevice will appear here.");
+        lv_obj_set_style_text_align(ed, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
+        lv_obj_set_style_text_font(ed, &lv_font_montserrat_16, LV_PART_MAIN);
+        lv_obj_set_style_text_color(ed, lv_color_hex(COL_MUTED), LV_PART_MAIN);
+        lv_obj_align(ed, LV_ALIGN_TOP_MID, 0, 92);
+        return;
+    }
+
+    lv_obj_t *list = lv_obj_create(parent);
+    lv_obj_remove_style_all(list);
+    lv_obj_set_size(list, 456, 386);
+    lv_obj_set_pos(list, 12, 66);
+    lv_obj_set_flex_flow(list, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(list, 10, LV_PART_MAIN);
+    lv_obj_set_scroll_dir(list, LV_DIR_VER);
+
+    for (size_t i = 0; i < _recent_entry_count; ++i) {
+        const jot_history_entry_t &entry = _recent_entries[i];
+
+        lv_obj_t *card = lv_button_create(list);
+        lv_obj_set_size(card, 456, 108);
+        lv_obj_set_style_radius(card, 14, LV_PART_MAIN);
+        lv_obj_set_style_bg_color(card, lv_color_hex(COL_CARD), LV_PART_MAIN);
+        lv_obj_set_style_bg_opa(card, LV_OPA_COVER, LV_PART_MAIN);
+        lv_obj_set_style_border_width(card, 1, LV_PART_MAIN);
+        lv_obj_set_style_border_color(card, lv_color_hex(COL_BORDER), LV_PART_MAIN);
+        lv_obj_set_style_shadow_width(card, 0, LV_PART_MAIN);
+        lv_obj_set_style_pad_all(card, 0, LV_PART_MAIN);
+        lv_obj_clear_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_event_cb(
+            card, recent_select_cb, LV_EVENT_CLICKED,
+            reinterpret_cast<void *>(static_cast<uintptr_t>(entry.seq)));
+
+        char st_buf[32];
+        uint32_t pill_bg = 0;
+        uint32_t pill_fg = 0;
+        format_note_status_pill(entry.note, st_buf, sizeof(st_buf), &pill_bg, &pill_fg);
+
+        lv_obj_t *pill = lv_obj_create(card);
+        lv_obj_remove_style_all(pill);
+        lv_obj_set_height(pill, 22);
+        lv_obj_set_width(pill, LV_SIZE_CONTENT);
+        lv_obj_set_pos(pill, 14, 10);
+        lv_obj_set_style_radius(pill, 11, LV_PART_MAIN);
+        lv_obj_set_style_pad_hor(pill, 10, LV_PART_MAIN);
+        lv_obj_set_style_bg_color(pill, lv_color_hex(pill_bg), LV_PART_MAIN);
+        lv_obj_set_style_bg_opa(pill, LV_OPA_COVER, LV_PART_MAIN);
+        lv_obj_clear_flag(pill, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_t *pl = lv_label_create(pill);
+        lv_label_set_text(pl, st_buf);
+        lv_obj_set_style_text_font(pl, &lv_font_montserrat_12, LV_PART_MAIN);
+        lv_obj_set_style_text_color(pl, lv_color_hex(pill_fg), LV_PART_MAIN);
+        lv_obj_center(pl);
+
+        char tm_buf[32];
+        format_history_time(entry, tm_buf, sizeof(tm_buf));
+        lv_obj_t *tl = lv_label_create(card);
+        lv_label_set_text(tl, tm_buf);
+        lv_obj_set_style_text_font(tl, &lv_font_montserrat_12, LV_PART_MAIN);
+        lv_obj_set_style_text_color(tl, lv_color_hex(COL_DIM), LV_PART_MAIN);
+        lv_obj_align(tl, LV_ALIGN_TOP_RIGHT, -32, 14);
+
+        lv_obj_t *chev = lv_label_create(card);
+        lv_label_set_text(chev, LV_SYMBOL_RIGHT);
+        lv_obj_set_style_text_font(chev, &lv_font_montserrat_14, LV_PART_MAIN);
+        lv_obj_set_style_text_color(chev, lv_color_hex(COL_DIM), LV_PART_MAIN);
+        lv_obj_align(chev, LV_ALIGN_RIGHT_MID, -14, 0);
+
+        lv_obj_t *snip = lv_label_create(card);
+        lv_label_set_text(snip, entry.snippet[0] ? entry.snippet : "(empty note)");
+        lv_obj_set_size(snip, 404, 38);
+        lv_label_set_long_mode(snip, LV_LABEL_LONG_MODE_DOTS);
+        lv_obj_set_style_text_font(snip, &lv_font_montserrat_16, LV_PART_MAIN);
+        lv_obj_set_style_text_color(snip, lv_color_hex(COL_TEXT), LV_PART_MAIN);
+        lv_obj_set_pos(snip, 14, 38);
+
+        char oc_buf[192];
+        format_outcome_summary(entry.note, oc_buf, sizeof(oc_buf));
+        lv_obj_t *oc_lbl = lv_label_create(card);
+        lv_label_set_text(oc_lbl, oc_buf);
+        lv_obj_set_width(oc_lbl, 404);
+        lv_label_set_long_mode(oc_lbl, LV_LABEL_LONG_MODE_DOTS);
+        lv_obj_set_style_text_font(oc_lbl, &lv_font_montserrat_12, LV_PART_MAIN);
+        lv_obj_set_style_text_color(oc_lbl, lv_color_hex(COL_MUTED), LV_PART_MAIN);
+        lv_obj_set_pos(oc_lbl, 14, 82);
+    }
+}
+
+void Jot::buildRecentDetail(lv_obj_t *parent, const jot_history_entry_t &entry)
+{
+    const bool busy = (_snap != nullptr && _snap->history_busy_seq == entry.seq);
+    const bool ref_pending = busy && _snap->history_refresh_pending;
+    const bool keep_pending = busy && _snap->history_keep_pending;
+    const bool has_outcomes = (entry.note.outcome_count > 0 && !entry.note.kept_as_note);
+    const bool can_keep = (has_outcomes && entry.note.note_id[0] != '\0');
+
+    lv_obj_t *hdr = lv_obj_create(parent);
+    lv_obj_remove_style_all(hdr);
+    lv_obj_set_size(hdr, 480, 56);
+    lv_obj_set_pos(hdr, 0, 0);
+    lv_obj_set_style_bg_color(hdr, lv_color_hex(0x0C1119), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(hdr, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_border_side(hdr, LV_BORDER_SIDE_BOTTOM, LV_PART_MAIN);
+    lv_obj_set_style_border_width(hdr, 1, LV_PART_MAIN);
+    lv_obj_set_style_border_color(hdr, lv_color_hex(0x1D2635), LV_PART_MAIN);
+    lv_obj_clear_flag(hdr, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *back_btn = make_btn(
+        hdr, 102, 40, COL_BTN, COL_BORDER, LV_SYMBOL_LEFT " Recent",
+        COL_TEXT, &lv_font_montserrat_16, recent_detail_back_cb, this);
+    lv_obj_set_pos(back_btn, 12, 8);
+    lv_obj_set_ext_click_area(back_btn, 4);
+
+    lv_obj_t *title = lv_label_create(hdr);
+    lv_label_set_text(title, "Note");
+    lv_obj_set_style_text_font(title, &lv_font_montserrat_18, LV_PART_MAIN);
+    lv_obj_set_style_text_color(title, lv_color_hex(COL_TEXT), LV_PART_MAIN);
+    lv_obj_align(title, LV_ALIGN_CENTER, 0, 0);
+
+    if (entry.note.note_id[0]) {
+        lv_obj_t *ref_btn = make_btn(
+            hdr, 42, 40, COL_CARD_ALT, COL_BORDER,
+            ref_pending ? "..." : LV_SYMBOL_REFRESH,
+            COL_CYAN, &lv_font_montserrat_16, recent_refresh_cb, this);
+        lv_obj_set_pos(ref_btn, 426, 8);
+        lv_obj_set_ext_click_area(ref_btn, 4);
+        if (ref_pending) {
+            lv_obj_add_state(ref_btn, LV_STATE_DISABLED);
+        }
+    }
+
+    char st_buf[32];
+    uint32_t pill_bg = 0;
+    uint32_t pill_fg = 0;
+    format_note_status_pill(entry.note, st_buf, sizeof(st_buf), &pill_bg, &pill_fg);
+
+    lv_obj_t *pill = lv_obj_create(parent);
+    lv_obj_remove_style_all(pill);
+    lv_obj_set_height(pill, 28);
+    lv_obj_set_width(pill, LV_SIZE_CONTENT);
+    lv_obj_set_pos(pill, 12, 66);
+    lv_obj_set_style_radius(pill, 14, LV_PART_MAIN);
+    lv_obj_set_style_pad_hor(pill, 12, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(pill, lv_color_hex(pill_bg), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(pill, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_t *pl = lv_label_create(pill);
+    lv_label_set_text(pl, st_buf);
+    lv_obj_set_style_text_font(pl, &lv_font_montserrat_14, LV_PART_MAIN);
+    lv_obj_set_style_text_color(pl, lv_color_hex(pill_fg), LV_PART_MAIN);
+    lv_obj_center(pl);
+
+    char tm_buf[32];
+    format_history_time(entry, tm_buf, sizeof(tm_buf));
+    lv_obj_t *tl = lv_label_create(parent);
+    lv_label_set_text(tl, tm_buf);
+    lv_obj_set_style_text_font(tl, &lv_font_montserrat_14, LV_PART_MAIN);
+    lv_obj_set_style_text_color(tl, lv_color_hex(COL_DIM), LV_PART_MAIN);
+    lv_obj_align(tl, LV_ALIGN_TOP_RIGHT, -16, 72);
+
+    const int list_h = can_keep ? 284 : 348;
+    lv_obj_t *list = lv_obj_create(parent);
+    lv_obj_remove_style_all(list);
+    lv_obj_set_size(list, 456, list_h);
+    lv_obj_set_pos(list, 12, 102);
+    lv_obj_set_flex_flow(list, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(list, 8, LV_PART_MAIN);
+    lv_obj_set_scroll_dir(list, LV_DIR_VER);
+
+    /* Saved snippet card */
+    lv_obj_t *snip_card = lv_obj_create(list);
+    lv_obj_remove_style_all(snip_card);
+    lv_obj_set_width(snip_card, 456);
+    lv_obj_set_height(snip_card, LV_SIZE_CONTENT);
+    lv_obj_set_style_radius(snip_card, 14, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(snip_card, lv_color_hex(COL_SURFACE), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(snip_card, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_border_width(snip_card, 1, LV_PART_MAIN);
+    lv_obj_set_style_border_color(snip_card, lv_color_hex(COL_BORDER), LV_PART_MAIN);
+    lv_obj_set_style_pad_all(snip_card, 14, LV_PART_MAIN);
+    lv_obj_t *snip_lbl = lv_label_create(snip_card);
+    lv_label_set_text(snip_lbl, entry.snippet[0] ? entry.snippet : "(empty note)");
+    lv_obj_set_width(snip_lbl, 424);
+    lv_label_set_long_mode(snip_lbl, LV_LABEL_LONG_MODE_WRAP);
+    lv_obj_set_style_text_font(snip_lbl, text_font_20(), LV_PART_MAIN);
+    lv_obj_set_style_text_color(snip_lbl, lv_color_hex(COL_TEXT), LV_PART_MAIN);
+
+    if (has_outcomes) {
+        for (uint8_t i = 0; i < entry.note.outcome_count; ++i) {
+            const jot_outcome_t &oc = entry.note.outcomes[i];
+            lv_obj_t *card = lv_obj_create(list);
+            lv_obj_remove_style_all(card);
+            lv_obj_set_size(card, 456, 84);
+            lv_obj_set_style_radius(card, 14, LV_PART_MAIN);
+            lv_obj_set_style_bg_color(card, lv_color_hex(COL_CARD), LV_PART_MAIN);
+            lv_obj_set_style_bg_opa(card, LV_OPA_COVER, LV_PART_MAIN);
+            lv_obj_set_style_border_width(card, 1, LV_PART_MAIN);
+            lv_obj_set_style_border_color(card, lv_color_hex(COL_BORDER), LV_PART_MAIN);
+            lv_obj_clear_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+
+            const char *type_lbl = "ITEM";
+            uint32_t type_col = COL_CYAN;
+            char sub[96] = {};
+            if (strcmp(oc.target_type, "task") == 0) {
+                type_lbl = "TASK";
+                type_col = COL_CYAN;
+                if (oc.for_name[0]) {
+                    snprintf(sub, sizeof(sub), " - For %s", oc.for_name);
+                }
+            } else if (strcmp(oc.target_type, "list_entry") == 0) {
+                type_lbl = "LIST";
+                type_col = COL_GREEN;
+                if (oc.list_name[0]) {
+                    snprintf(sub, sizeof(sub), " - %s", oc.list_name);
+                }
+            } else if (strcmp(oc.target_type, "event") == 0) {
+                type_lbl = "EVENT";
+                type_col = COL_AMBER;
+                if (oc.for_name[0]) {
+                    snprintf(sub, sizeof(sub), " - For %s", oc.for_name);
+                }
+            }
+
+            char meta[128];
+            snprintf(meta, sizeof(meta), "%s%s", type_lbl, sub);
+            lv_obj_t *meta_lbl = lv_label_create(card);
+            lv_label_set_text(meta_lbl, meta);
+            lv_obj_set_width(meta_lbl, 326);
+            lv_label_set_long_mode(meta_lbl, LV_LABEL_LONG_MODE_DOTS);
+            lv_obj_set_style_text_font(meta_lbl, &lv_font_montserrat_14, LV_PART_MAIN);
+            lv_obj_set_style_text_color(
+                meta_lbl, lv_color_hex(oc.undone ? COL_DIM : type_col), LV_PART_MAIN);
+            lv_obj_set_pos(meta_lbl, 14, 10);
+
+            lv_obj_t *title_lbl = lv_label_create(card);
+            lv_label_set_text(title_lbl, oc.title[0] ? oc.title : "(untitled)");
+            lv_obj_set_size(title_lbl, 326, 48);
+            lv_label_set_long_mode(title_lbl, LV_LABEL_LONG_MODE_DOTS);
+            lv_obj_set_style_text_font(title_lbl, text_font_20(), LV_PART_MAIN);
+            lv_obj_set_style_text_color(
+                title_lbl, lv_color_hex(oc.undone ? COL_DIM : COL_TEXT), LV_PART_MAIN);
+            lv_obj_set_pos(title_lbl, 14, 30);
+
+            const char *btn_txt = oc.undone ? "Undone" : (oc.undo_pending ? "..." : "Undo");
+            lv_obj_t *ubtn = make_btn(
+                card, 92, 42,
+                oc.undone ? 0x1A212D : COL_UNDO_BG,
+                oc.undone ? 0x263144 : COL_UNDO_FG,
+                btn_txt,
+                oc.undone ? COL_DIM : COL_UNDO_FG,
+                &lv_font_montserrat_16,
+                recent_undo_cb,
+                reinterpret_cast<void *>(static_cast<uintptr_t>(i)));
+            lv_obj_set_pos(ubtn, 352, 21);
+            lv_obj_set_ext_click_area(ubtn, 6);
+            if (oc.undone || oc.undo_pending || !entry.note.note_id[0]) {
+                lv_obj_add_state(ubtn, LV_STATE_DISABLED);
+            }
+        }
+        if (entry.note.extra_outcome_count > 0) {
+            lv_obj_t *more = lv_label_create(list);
+            char mbuf[32];
+            snprintf(mbuf, sizeof(mbuf), "+%u more",
+                     static_cast<unsigned>(entry.note.extra_outcome_count));
+            lv_label_set_text(more, mbuf);
+            lv_obj_set_style_text_font(more, &lv_font_montserrat_14, LV_PART_MAIN);
+            lv_obj_set_style_text_color(more, lv_color_hex(COL_MUTED), LV_PART_MAIN);
+        }
+    }
+
+    if (can_keep) {
+        lv_obj_t *keep = make_btn(
+            parent, 456, 54, COL_CARD_ALT, 0x3A4D6B,
+            keep_pending ? "..." : "Keep as Note",
+            COL_TEXT, &lv_font_montserrat_18, recent_keep_cb, this);
+        lv_obj_set_pos(keep, 12, 394);
+        if (keep_pending) {
+            lv_obj_add_state(keep, LV_STATE_DISABLED);
+        }
     }
 }
 
@@ -1437,12 +2053,34 @@ void Jot::showKeyboard(KbMode mode, const char *title, const char *initial, bool
     lv_obj_set_style_text_color(_kb_ta, lv_color_hex(COL_TEXT), LV_PART_MAIN);
     lv_obj_set_style_text_font(_kb_ta, multiline ? text_font_20() : &lv_font_montserrat_18, LV_PART_MAIN);
 
+    lv_obj_add_state(_kb_ta, LV_STATE_FOCUSED);
+
     _kb = lv_keyboard_create(_kb_overlay);
     lv_obj_set_size(_kb, 464, 250);
     lv_obj_set_pos(_kb, 8, 186);
-    lv_obj_set_style_pad_all(_kb, 4, LV_PART_MAIN);
     configure_ascii_keyboard(_kb);
+    lv_obj_set_style_pad_all(_kb, 2, LV_PART_MAIN);
+    lv_obj_set_style_pad_row(_kb, 3, LV_PART_MAIN);
+    lv_obj_set_style_pad_column(_kb, 2, LV_PART_MAIN);
+    lv_obj_set_style_border_width(_kb, 0, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(_kb, lv_color_hex(COL_BG), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(_kb, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(_kb, lv_color_hex(COL_BTN), LV_PART_ITEMS);
+    lv_obj_set_style_bg_color(
+        _kb, lv_color_hex(0x165378),
+        static_cast<lv_style_selector_t>(LV_PART_ITEMS) | static_cast<lv_style_selector_t>(LV_STATE_CHECKED));
+    lv_obj_set_style_bg_color(
+        _kb, lv_color_hex(0x208BC2),
+        static_cast<lv_style_selector_t>(LV_PART_ITEMS) | static_cast<lv_style_selector_t>(LV_STATE_PRESSED));
+    lv_obj_set_style_text_color(_kb, lv_color_hex(COL_TEXT), LV_PART_ITEMS);
+    lv_obj_set_style_text_color(
+        _kb, lv_color_white(),
+        static_cast<lv_style_selector_t>(LV_PART_ITEMS) | static_cast<lv_style_selector_t>(LV_STATE_CHECKED));
+    lv_obj_set_style_text_font(_kb, &lv_font_montserrat_18, LV_PART_ITEMS);
+    lv_obj_set_style_border_width(_kb, 0, LV_PART_ITEMS);
+    lv_obj_set_style_radius(_kb, 8, LV_PART_ITEMS);
     lv_keyboard_set_textarea(_kb, _kb_ta);
+    lv_keyboard_set_mode(_kb, LV_KEYBOARD_MODE_TEXT_LOWER);
     lv_obj_add_event_cb(_kb, kb_event_cb, LV_EVENT_ALL, this);
 }
 
@@ -1493,6 +2131,10 @@ void Jot::timer_cb(lv_timer_t *timer)
     }
     self->updateLiveWidgets(*self->_snap);
     self->updateNotice(*self->_snap);
+    if (self->_recent_overlay != nullptr &&
+            (self->_recent_dirty || self->_snap->history_rev != self->_rendered_history_rev)) {
+        self->refreshRecentView();
+    }
 
     const uint32_t now = lv_tick_get();
     if (now - self->_last_ts_poll_tick >= 500) {
@@ -1511,6 +2153,26 @@ void Jot::timer_cb(lv_timer_t *timer)
             self->_auto_health_checked = false;
         }
     }
+}
+
+void Jot::header_back_cb(lv_event_t *e)
+{
+    auto *self = static_cast<Jot *>(lv_event_get_user_data(e));
+    if (self != nullptr) {
+        self->back();
+    }
+}
+
+void Jot::recent_btn_cb(lv_event_t *e)
+{
+    auto *self = static_cast<Jot *>(lv_event_get_user_data(e));
+    if (self == nullptr) {
+        return;
+    }
+    if (self->_snap && self->_snap->state == JOT_STATE_RECORDING) {
+        return;
+    }
+    self->showRecentView();
 }
 
 void Jot::ts_pill_cb(lv_event_t *e)
@@ -1670,6 +2332,14 @@ void Jot::cfg_close_cb(lv_event_t *e)
     }
 }
 
+void Jot::cfg_backdrop_cb(lv_event_t *e)
+{
+    auto *self = static_cast<Jot *>(lv_event_get_user_data(e));
+    if (self && lv_event_get_target(e) == self->_cfg_overlay) {
+        self->hideConfigSheet();
+    }
+}
+
 void Jot::cfg_clear_token_cb(lv_event_t *e)
 {
     auto *self = static_cast<Jot *>(lv_event_get_user_data(e));
@@ -1693,6 +2363,58 @@ void Jot::check_health_cb(lv_event_t *e)
 {
     (void)e;
     jot_backend_request_health_check();
+}
+
+void Jot::recent_back_cb(lv_event_t *e)
+{
+    auto *self = static_cast<Jot *>(lv_event_get_user_data(e));
+    if (self != nullptr) {
+        self->hideRecentView();
+    }
+}
+
+void Jot::recent_detail_back_cb(lv_event_t *e)
+{
+    auto *self = static_cast<Jot *>(lv_event_get_user_data(e));
+    if (self != nullptr) {
+        self->_recent_selected_seq = 0;
+        self->_recent_dirty = true;
+    }
+}
+
+void Jot::recent_select_cb(lv_event_t *e)
+{
+    if (Jot::_instance != nullptr) {
+        const auto seq = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(lv_event_get_user_data(e)));
+        if (seq != 0) {
+            Jot::_instance->_recent_selected_seq = seq;
+            Jot::_instance->_recent_dirty = true;
+        }
+    }
+}
+
+void Jot::recent_refresh_cb(lv_event_t *e)
+{
+    auto *self = static_cast<Jot *>(lv_event_get_user_data(e));
+    if (self != nullptr && self->_recent_selected_seq != 0) {
+        jot_backend_refresh_history_note(self->_recent_selected_seq);
+    }
+}
+
+void Jot::recent_keep_cb(lv_event_t *e)
+{
+    auto *self = static_cast<Jot *>(lv_event_get_user_data(e));
+    if (self != nullptr && self->_recent_selected_seq != 0) {
+        jot_backend_keep_history_note(self->_recent_selected_seq);
+    }
+}
+
+void Jot::recent_undo_cb(lv_event_t *e)
+{
+    if (Jot::_instance != nullptr && Jot::_instance->_recent_selected_seq != 0) {
+        const auto idx = static_cast<uint8_t>(reinterpret_cast<uintptr_t>(lv_event_get_user_data(e)));
+        jot_backend_undo_history_outcome(Jot::_instance->_recent_selected_seq, idx);
+    }
 }
 
 void Jot::kb_back_cb(lv_event_t *e)
