@@ -92,6 +92,14 @@ CONFIG_ML_STOP_TIMEOUT_MS=10000
 # CONFIG_ML_ENABLE_CONFIG_HTTPD is not set
 # CONFIG_ML_ENABLE_CELLULAR is not set
 # CONFIG_ML_SUBNET_ROUTER is not set
+# MicroLink attaches a raw lwIP WireGuard netif whose netif->state holds
+# struct wireguard_device*, not esp_netif_t*. In ESP-IDF 6.1, esp_netif's
+# global netif_callback_fn handles LWIP_NSC_{LINK,STATUS}_CHANGED and calls
+# lwip_get_esp_netif(netif), which reads netif->state unless LWIP_ESP_NETIF_DATA
+# is enabled. Enabling CONFIG_ESP_NETIF_BRIDGE_EN switches esp_netif to store
+# its pointer in netif->client_data (NULL on the WireGuard netif), avoiding a
+# LoadProhibited panic when WireGuard brings its netif up/down.
+CONFIG_ESP_NETIF_BRIDGE_EN=y
 
 
 # SD media libraries need normal long UTF-8 filenames.  CP936 keeps Chinese
