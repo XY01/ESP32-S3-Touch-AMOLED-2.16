@@ -13,8 +13,6 @@
 
 #include "driver/usb_serial_jtag.h"
 #include "audio_session.h"
-#include "VideoPlayer.hpp"
-#include "XiaozhiUi.hpp"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_lv_adapter.h"
@@ -49,7 +47,6 @@ enum class AsyncCommand : uint8_t {
     HOME,
     BACK,
     CAPTURE,
-    CHAT_LAYOUT,
 };
 
 struct PointerSample {
@@ -349,12 +346,11 @@ void command_stats()
     const uint64_t flush_wait_time = state.flush_wait_time_us.exchange(0, std::memory_order_relaxed);
     const uint32_t full_frames = state.full_screen_frames.exchange(0, std::memory_order_relaxed);
     const uint64_t flushed_pixels = state.flushed_pixels.exchange(0, std::memory_order_relaxed);
-    const uint32_t video_presented = esp_brookesia::apps::VideoPlayer::requestInstance()->getPresentedFrameCount();
     state.stats_epoch_us = now;
     reply("UIDIAG STATS elapsed_ms=%lld render=%u render_fps=%.2f render_avg_ms=%.2f "
           "flush_segments=%u flush_segment_avg_ms=%.2f "
           "flush_waits=%u flush_wait_avg_ms=%.2f flush_wait_total_ms=%.2f "
-          "full_screen_frames=%u flushed_pixels=%llu video_presented=%u "
+          "full_screen_frames=%u flushed_pixels=%llu "
           "internal_free=%u internal_largest=%u psram_free=%u psram_largest=%u max_flush_bytes=%u invalid_flushes=%u\n",
           static_cast<long long>(elapsed / 1000), renders,
           elapsed ? renders * 1000000.0 / elapsed : 0.0,
@@ -362,7 +358,7 @@ void command_stats()
           flushes ? flush_time / 1000.0 / flushes : 0.0,
           flush_waits, flush_waits ? flush_wait_time / 1000.0 / flush_waits : 0.0,
           flush_wait_time / 1000.0,
-          full_frames, static_cast<unsigned long long>(flushed_pixels), video_presented,
+          full_frames, static_cast<unsigned long long>(flushed_pixels),
           static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
           static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)),
           static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)),
@@ -428,7 +424,7 @@ void command_audio_probe()
         return;
     }
 
-    esp_err_t result = audio_session_acquire(AUDIO_OWNER_MUSIC);
+    esp_err_t result = audio_session_acquire(AUDIO_OWNER_DIAGNOSTICS);
     if (result != ESP_OK) {
         reply("UIDIAG AUDIO ERR acquire=%s\n", esp_err_to_name(result));
         return;
@@ -527,7 +523,7 @@ void command_audio_probe()
     if (tone != nullptr) {
         heap_caps_free(tone);
     }
-    (void)audio_session_release(AUDIO_OWNER_MUSIC);
+    (void)audio_session_release(AUDIO_OWNER_DIAGNOSTICS);
     if (result == ESP_OK) {
         reply("UIDIAG AUDIO END OK\n");
     } else {
@@ -540,29 +536,6 @@ void command_capture_on_lvgl()
     lv_obj_t *screen = lv_display_get_screen_active(state.display);
     state.capture = screen ? lv_snapshot_take(screen, LV_COLOR_FORMAT_RGB565) : nullptr;
     append_async_reply(state.capture == nullptr ? "UIDIAG ERR capture\n" : "UIDIAG CAPTURE READY\n");
-}
-
-void command_chat_layout_on_lvgl()
-{
-    // Off-screen, real-device rasterization of the production view.  These
-    // clearly marked samples validate long-text clipping without changing the
-    // active conversation or displaying synthetic messages on the panel.
-    lv_obj_t *screen = lv_obj_create(nullptr);
-    lv_obj_set_size(screen, 480, 480);
-    esp_brookesia::apps::XiaozhiUi preview;
-    if (preview.create(screen, nullptr, nullptr, true)) {
-        preview.setNetworkReady(true);
-        preview.setMode(esp_brookesia::apps::XiaozhiUi::Mode::Ready);
-        preview.setStatus("Long-text layout test");
-        preview.setHint("Tap the button to talk");
-        preview.setChatMessage("user", "用户长文本布局测试：这是一段较长的用户消息，用于验证多行换行、独立滚动以及边界裁剪。文字不能进入助手回复区域，也不能覆盖下方的提示和按钮。");
-        preview.setChatMessage("assistant", "助手长回复布局测试：这段内容专门验证固定回复区域。\n第一段：较长回答应在自身容器内换行。\n第二段：超出可见范围时允许上下滚动。\n第三段：底部提示与操作按钮必须保持独立。\n第四段：无论回复长度如何变化，都不能绘制到提示或按钮上。\n第五段：这仍然是设备上的真实 LVGL 渲染，不是浏览器排版示意。");
-        lv_obj_update_layout(preview.root());
-        state.capture = lv_snapshot_take(preview.root(), LV_COLOR_FORMAT_RGB565);
-    }
-    preview.destroy();
-    lv_obj_delete(screen);
-    append_async_reply(state.capture ? "UIDIAG CAPTURE READY\n" : "UIDIAG ERR capture\n");
 }
 
 void transmit_capture()
@@ -619,9 +592,6 @@ void async_command_cb(void *)
     case AsyncCommand::CAPTURE:
         command_capture_on_lvgl();
         break;
-    case AsyncCommand::CHAT_LAYOUT:
-        command_chat_layout_on_lvgl();
-        break;
     case AsyncCommand::NONE:
         append_async_reply("UIDIAG ERR command\n");
         break;
@@ -652,7 +622,7 @@ bool submit_async_command(AsyncCommand command, const char *specifier = nullptr)
         return false;
     }
     write_text(state.async_reply);
-    if (command == AsyncCommand::CAPTURE || command == AsyncCommand::CHAT_LAYOUT) {
+    if (command == AsyncCommand::CAPTURE) {
         transmit_capture();
     }
     return true;
@@ -707,8 +677,6 @@ void process_command(char *line)
         command_pointer(command, arg1, arg2, arg3, arg4);
     } else if (strcmp(command, "capture") == 0) {
         if (!submit_async_command(AsyncCommand::CAPTURE)) reply("UIDIAG ERR async\n");
-    } else if (strcmp(command, "layout_chat") == 0) {
-        if (!submit_async_command(AsyncCommand::CHAT_LAYOUT)) reply("UIDIAG ERR async\n");
     } else if (strcmp(command, "stats") == 0) {
         command_stats();
     } else if (strcmp(command, "audio_probe") == 0) {

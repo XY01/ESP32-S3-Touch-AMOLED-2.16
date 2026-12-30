@@ -15,7 +15,6 @@
 
 #include "../Settings.hpp"
 #include "SettingsUI.hpp"
-#include "chat_history.h"
 #include "esp_chip_info.h"
 #include "esp_heap_caps.h"
 #include "esp_lv_adapter.h"
@@ -171,8 +170,6 @@ esp_err_t exportDiagnostics(char *path, size_t path_size)
         } else {
             ok = ok && fputs("system_status=unavailable\n", file) != EOF;
         }
-        ok = ok && fprintf(file, "ai_chat_history_enabled=%d\n",
-                           chat_history_is_enabled()) >= 0;
         ok = ok && fflush(file) == 0;
         ok = ok && fsync(fileno(file)) == 0;
         ok = fclose(file) == 0 && ok;
@@ -279,7 +276,7 @@ bool StoragePage::ensureWorker()
     return true;
 }
 
-bool StoragePage::enqueue(WorkerCommand command, bool enabled)
+bool StoragePage::enqueue(WorkerCommand command)
 {
     if (worker_queue == nullptr) {
         return false;
@@ -287,7 +284,6 @@ bool StoragePage::enqueue(WorkerCommand command, bool enabled)
     const WorkerRequest request = {
         .command = command,
         .generation = page_generation.load(),
-        .enabled = enabled,
     };
     return xQueueSend(worker_queue, &request, 0) == pdTRUE;
 }
@@ -330,22 +326,6 @@ void StoragePage::createUi()
         settings_ui::add_info_row(list, nullptr, "Sequential read", "--", style_row));
     crc_value = getValueLabel(
         settings_ui::add_info_row(list, nullptr, "CRC check", "Not tested", style_row));
-
-    settings_ui::add_section(list, "AIChats", style_section);
-    lv_obj_t *chat_row = lv_list_add_button(list, nullptr, nullptr);
-    lv_obj_add_style(chat_row, &style_row, LV_PART_MAIN);
-    lv_obj_clear_flag(chat_row, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_t *chat_label = lv_label_create(chat_row);
-    lv_label_set_text(chat_label, "Save text history");
-    lv_label_set_long_mode(chat_label, LV_LABEL_LONG_MODE_DOTS);
-    lv_obj_set_flex_grow(chat_label, 1);
-    lv_obj_set_style_text_font(chat_label, &lv_font_montserrat_24, LV_PART_MAIN);
-    chat_history_switch = lv_switch_create(chat_row);
-    lv_obj_set_size(chat_history_switch, 64, 36);
-    if (chat_history_is_enabled()) {
-        lv_obj_add_state(chat_history_switch, LV_STATE_CHECKED);
-    }
-    lv_obj_add_event_cb(chat_history_switch, chatHistoryEventCallback, LV_EVENT_VALUE_CHANGED, this);
 
     settings_ui::add_section(list, "Actions", style_section);
     refresh_button = addActionButton(list, LV_SYMBOL_REFRESH "  Rescan card", style_row,
@@ -395,7 +375,6 @@ void StoragePage::destroyUi()
         benchmark_button = nullptr;
         export_button = nullptr;
         eject_button = nullptr;
-        chat_history_switch = nullptr;
         settings_ui::reset_list_styles(style_list, style_row, style_section, style_pressed);
     }
 }
@@ -403,7 +382,7 @@ void StoragePage::destroyUi()
 void StoragePage::setBusy(bool busy, const char *message)
 {
     lv_obj_t *controls[] = {
-        refresh_button, benchmark_button, export_button, eject_button, chat_history_switch,
+        refresh_button, benchmark_button, export_button, eject_button,
         usb_button, usb_dialog.cancel, usb_dialog.confirm,
     };
     for (lv_obj_t *control : controls) {
@@ -464,27 +443,6 @@ void StoragePage::actionEventCallback(lv_event_t *event)
     }
 }
 
-void StoragePage::chatHistoryEventCallback(lv_event_t *event)
-{
-    if (lv_event_get_code(event) != LV_EVENT_VALUE_CHANGED) {
-        return;
-    }
-    auto *page = static_cast<StoragePage *>(lv_event_get_user_data(event));
-    if (page == nullptr || !page->page_active || page->chat_history_switch == nullptr) {
-        return;
-    }
-    const bool enabled = lv_obj_has_state(page->chat_history_switch, LV_STATE_CHECKED);
-    page->setBusy(true, enabled ? "Enabling history..." : "Disabling history...");
-    if (!page->enqueue(WorkerCommand::SetChatHistory, enabled)) {
-        if (enabled) {
-            lv_obj_remove_state(page->chat_history_switch, LV_STATE_CHECKED);
-        } else {
-            lv_obj_add_state(page->chat_history_switch, LV_STATE_CHECKED);
-        }
-        page->setBusy(false, "Request queue busy");
-    }
-}
-
 void StoragePage::workerTask(void *argument)
 {
     auto *page = static_cast<StoragePage *>(argument);
@@ -530,12 +488,8 @@ void StoragePage::workerTask(void *argument)
             result->operation_result =
                 exportDiagnostics(result->diagnostics_path, sizeof(result->diagnostics_path));
             break;
-        case WorkerCommand::SetChatHistory:
-            result->operation_result = chat_history_set_enabled(request.enabled);
-            break;
         }
 
-        result->chat_history_enabled = chat_history_is_enabled();
         result->info_result = storage_service_get_info(&result->info);
         lv_result_t async_result = LV_RESULT_INVALID;
         if (esp_lv_adapter_lock(-1) == ESP_OK) {
@@ -611,14 +565,6 @@ void StoragePage::applyWorkerResult(const WorkerResult &result)
 {
     applyInfo(result.info, result.info_result);
 
-    if (chat_history_switch != nullptr) {
-        if (result.chat_history_enabled) {
-            lv_obj_add_state(chat_history_switch, LV_STATE_CHECKED);
-        } else {
-            lv_obj_remove_state(chat_history_switch, LV_STATE_CHECKED);
-        }
-    }
-
     char message[176] = {};
     if (result.operation_result != ESP_OK) {
         if (result.command == WorkerCommand::UsbReader) {
@@ -658,12 +604,6 @@ void StoragePage::applyWorkerResult(const WorkerResult &result)
             break;
         case WorkerCommand::ExportDiagnostics:
             snprintf(message, sizeof(message), "Saved: %s", result.diagnostics_path);
-            break;
-        case WorkerCommand::SetChatHistory:
-            strlcpy(message,
-                    result.chat_history_enabled ? "AIChats history enabled"
-                                                : "AIChats history disabled",
-                    sizeof(message));
             break;
         }
     }

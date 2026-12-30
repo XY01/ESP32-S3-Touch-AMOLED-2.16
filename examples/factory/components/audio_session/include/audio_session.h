@@ -53,10 +53,8 @@ extern "C" {
  */
 typedef enum {
     AUDIO_OWNER_NONE = 0,
-    AUDIO_OWNER_MUSIC,
-    AUDIO_OWNER_VIDEO,
     AUDIO_OWNER_SPEC_ANALYZER,
-    AUDIO_OWNER_XIAOZHI,
+    AUDIO_OWNER_DIAGNOSTICS,
     AUDIO_OWNER_MAX,
 } audio_owner_t;
 

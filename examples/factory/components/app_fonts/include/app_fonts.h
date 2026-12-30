@@ -13,7 +13,6 @@ extern "C" {
 #endif
 
 const lv_font_t *app_font_text_20(void);
-const lv_font_t *app_font_text_30(void);
 
 /** Retain the shared font cache for one application's active LVGL view. */
 void app_fonts_acquire(void);

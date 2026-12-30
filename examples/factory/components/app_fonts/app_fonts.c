@@ -14,7 +14,6 @@
 
 static const char *TAG = "app_fonts";
 static const char FONT_20_PATH[] = FACTORY_SPIFFS_MOUNT_POINT "/fonts/font20.bin";
-static const char FONT_30_PATH[] = FACTORY_SPIFFS_MOUNT_POINT "/xiaozhi/font.bin";
 static const size_t MAX_FONT_SIZE = 3 * 1024 * 1024;
 
 typedef struct {
@@ -23,7 +22,6 @@ typedef struct {
 } loaded_font_t;
 
 static loaded_font_t s_font_20;
-static loaded_font_t s_font_30;
 static unsigned int s_references;
 
 static const lv_font_t *load(loaded_font_t *cache, const char *path, const lv_font_t *fallback)
@@ -91,11 +89,6 @@ const lv_font_t *app_font_text_20(void)
     return load(&s_font_20, FONT_20_PATH, &lv_font_montserrat_20);
 }
 
-const lv_font_t *app_font_text_30(void)
-{
-    return load(&s_font_30, FONT_30_PATH, &lv_font_montserrat_30);
-}
-
 void app_fonts_acquire(void)
 {
     ++s_references;
@@ -112,5 +105,4 @@ void app_fonts_release(void)
         return;
     }
     release(&s_font_20);
-    release(&s_font_30);
 }

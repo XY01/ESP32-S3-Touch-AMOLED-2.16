@@ -1,2 +1,4 @@
 dependencies:
   idf: ">=6.0"
+  78/xiaozhi-fonts:
+    version: "1.6.0"

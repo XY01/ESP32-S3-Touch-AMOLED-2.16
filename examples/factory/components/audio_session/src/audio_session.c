@@ -54,14 +54,10 @@ const char *audio_owner_name(audio_owner_t owner)
     switch (owner) {
     case AUDIO_OWNER_NONE:
         return "None";
-    case AUDIO_OWNER_MUSIC:
-        return "MusicPlayer";
-    case AUDIO_OWNER_VIDEO:
-        return "VideoPlayer";
     case AUDIO_OWNER_SPEC_ANALYZER:
         return "SpecAnalyzer";
-    case AUDIO_OWNER_XIAOZHI:
-        return "Xiaozhi";
+    case AUDIO_OWNER_DIAGNOSTICS:
+        return "Diagnostics";
     case AUDIO_OWNER_MAX:
     default:
         return "Invalid";

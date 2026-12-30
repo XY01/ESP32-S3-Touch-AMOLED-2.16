@@ -37,13 +37,11 @@ private:
         Benchmark,
         Eject,
         ExportDiagnostics,
-        SetChatHistory,
     };
 
     struct WorkerRequest {
         WorkerCommand command;
         uint32_t generation;
-        bool enabled;
     };
 
     struct WorkerResult {
@@ -54,19 +52,17 @@ private:
         esp_err_t info_result;
         storage_service_info_t info;
         storage_service_benchmark_t benchmark;
-        bool chat_history_enabled;
         char diagnostics_path[160];
     };
 
     static StoragePage *_instance;
 
     static void actionEventCallback(lv_event_t *event);
-    static void chatHistoryEventCallback(lv_event_t *event);
     static void workerTask(void *argument);
     static void workerResultAsyncCallback(void *argument);
 
     bool ensureWorker();
-    bool enqueue(WorkerCommand command, bool enabled = false);
+    bool enqueue(WorkerCommand command);
     void createUi();
     void showUsbDialog();
     void setBusy(bool busy, const char *message);
@@ -97,7 +93,6 @@ private:
     lv_obj_t *benchmark_button = nullptr;
     lv_obj_t *export_button = nullptr;
     lv_obj_t *eject_button = nullptr;
-    lv_obj_t *chat_history_switch = nullptr;
 
     lv_style_t style_list = {};
     lv_style_t style_row = {};

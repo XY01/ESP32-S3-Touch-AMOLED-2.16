@@ -13,7 +13,6 @@
 #include "esp_board_manager.h"
 #include "esp_brookesia.hpp"
 #include "square_theme.hpp"
-#include "ButtonTest.hpp"
 #include "usb_storage.h"
 #include "esp_check.h"
 #include "esp_err.h"
@@ -24,19 +23,11 @@
 #include "freertos/task.h"
 #include "nvs_flash.h"
 
-#include "Drawpanel.hpp"
 #include "Gallery.hpp"
-#include "MusicPlayer.hpp"
 #include "Motion.hpp"
-#include "Pomodoro.hpp"
-#include "Reader.hpp"
 #include "Settings.hpp"
 #include "SpecAnalyzer.hpp"
-#include "VideoPlayer.hpp"
-#include "XiaozhiApp.hpp"
 #include "audio_session.h"
-#include "chat_history.h"
-#include "esp_brookesia_app_calculator.hpp"
 #include "rtc_service.h"
 #include "storage_service.h"
 #include "system_status.hpp"
@@ -548,14 +539,6 @@ extern "C" void app_main(void)
     refresh_boot_loading(boot_loading, "Mounting SD card...", 22);
     ESP_UTILS_CHECK_ERROR_EXIT(storage_service_init(), "Initialize SD storage service failed");
 
-    refresh_boot_loading(boot_loading, "Loading chat history...", 28);
-    const esp_err_t chat_history_result = chat_history_init();
-    if (chat_history_result != ESP_OK) {
-        ESP_UTILS_LOGW(
-            "AIChats SD history unavailable: %s", esp_err_to_name(chat_history_result)
-        );
-    }
-
     refresh_boot_loading(boot_loading, "Mounting internal storage...", 34);
     const esp_err_t storage_result = factory_spiffs_mount();
     if (storage_result != ESP_OK && storage_result != ESP_ERR_INVALID_STATE) {
@@ -589,24 +572,16 @@ extern "C" void app_main(void)
         boot_loading.attachToSystemLayer(display);
     }
 
-    // Group media, interactive apps and utilities into three rows.
+    // Install the enabled applications on the home screen.
     using namespace esp_brookesia::apps;
     struct Shortcut {
         const char *name;
         systems::base::App *(*create)();
     };
     static constexpr Shortcut shortcuts[] = {
-        {"Music",      []() -> systems::base::App * { return MusicPlayer::requestInstance(); }},
         {"Gallery",    []() -> systems::base::App * { return Gallery::requestInstance(); }},
-        {"Video",      []() -> systems::base::App * { return VideoPlayer::requestInstance(); }},
-        {"Reader",     []() -> systems::base::App * { return Reader::requestInstance(); }},
         {"Motion",     []() -> systems::base::App * { return Motion::requestInstance(); }},
         {"Spectrum",   []() -> systems::base::App * { return SpecAnalyzer::requestInstance(); }},
-        {"Draw",       []() -> systems::base::App * { return Drawpanel::requestInstance(); }},
-        {"Pomodoro",   []() -> systems::base::App * { return Pomodoro::requestInstance(); }},
-        {"Calculator", []() -> systems::base::App * { return Calculator::requestInstance(); }},
-        {"Buttons",    []() -> systems::base::App * { return ButtonTest::requestInstance(); }},
-        {"AIChats",    []() -> systems::base::App * { return XiaozhiApp::requestInstance(); }},
         {"Settings",   []() -> systems::base::App * { return Settings::requestInstance(); }},
     };
     for (size_t i = 0; i < std::size(shortcuts); ++i) {

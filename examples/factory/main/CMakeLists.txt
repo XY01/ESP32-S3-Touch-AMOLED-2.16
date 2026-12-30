@@ -3,23 +3,14 @@ idf_component_register(
         "main.cpp"
     INCLUDE_DIRS "."
     REQUIRES
-        brookesia_app_calculator
         factory_io
         audio_session
-        ButtonTest
-        draw
         espressif__esp_lvgl_adapter
         Gallery
-        MusicPlayer
         Motion
-        Pomodoro
-        Reader
         rtc_service
         Settings
         SpecAnalyzer
-        VideoPlayer
-        XiaozhiApp
-        chat_history
         storage_service
         system_status
         ui_diagnostics
@@ -48,9 +39,9 @@ file(GENERATE
     CONTENT "${STORAGE_SOURCE_MANIFEST_CONTENT}\n"
 )
 
-# AIChats uses the complete Puhui 30 px glyph set.  Keep the multi-megabyte
-# binary in SPIFFS instead of linking it into the application image, and stage
-# it from the managed xiaozhi-fonts component so the source tree stays small.
+# Gallery and Settings use the Puhui 20 px glyph set for non-ASCII filenames
+# and SSIDs.  Keep the binary in SPIFFS instead of linking it into the
+# application image, staging it from the managed xiaozhi-fonts component.
 idf_build_get_property(build_components BUILD_COMPONENTS)
 set(XIAOZHI_FONTS_DIR "")
 foreach(component IN LISTS build_components)
@@ -64,16 +55,10 @@ if(NOT XIAOZHI_FONTS_DIR)
     message(FATAL_ERROR "xiaozhi-fonts component was not resolved")
 endif()
 
-set(XIAOZHI_COMMON_FONT
-    "${XIAOZHI_FONTS_DIR}/cbin/font_puhui_common_30_4.bin")
-if(NOT EXISTS "${XIAOZHI_COMMON_FONT}")
-    message(FATAL_ERROR "xiaozhi-fonts is missing font_puhui_common_30_4.bin")
+set(SHARED_COMMON_FONT "${XIAOZHI_FONTS_DIR}/cbin/font_puhui_common_20_4.bin")
+if(NOT EXISTS "${SHARED_COMMON_FONT}")
+    message(FATAL_ERROR "xiaozhi-fonts is missing font_puhui_common_20_4.bin")
 endif()
-
-set(READER_COMMON_FONT "${XIAOZHI_FONTS_DIR}/cbin/font_puhui_common_20_4.bin")
-
-set(XIAOZHI_COMMON_FONT_STAGED
-    "${STORAGE_STAGING_DIR}/xiaozhi/font.bin")
 
 add_custom_command(
     OUTPUT "${STORAGE_STAGING_STAMP}"
@@ -84,17 +69,12 @@ add_custom_command(
     COMMAND "${CMAKE_COMMAND}" -E make_directory
         "${STORAGE_STAGING_DIR}/fonts"
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-        "${READER_COMMON_FONT}" "${STORAGE_STAGING_DIR}/fonts/font20.bin"
-    COMMAND "${CMAKE_COMMAND}" -E make_directory
-        "${STORAGE_STAGING_DIR}/xiaozhi"
-    COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-        "${XIAOZHI_COMMON_FONT}" "${XIAOZHI_COMMON_FONT_STAGED}"
+        "${SHARED_COMMON_FONT}" "${STORAGE_STAGING_DIR}/fonts/font20.bin"
     COMMAND "${CMAKE_COMMAND}" -E touch "${STORAGE_STAGING_STAMP}"
     DEPENDS
         ${STORAGE_SOURCE_FILES}
         "${STORAGE_SOURCE_MANIFEST}"
-        "${XIAOZHI_COMMON_FONT}"
-        "${READER_COMMON_FONT}"
+        "${SHARED_COMMON_FONT}"
     COMMENT "Staging Brookesia SPIFFS resources"
     VERBATIM
 )
