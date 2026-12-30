@@ -14,6 +14,7 @@
 #include "./ui/PowerPage.hpp"
 #include "./ui/SoundPage.hpp"
 #include "./ui/StoragePage.hpp"
+#include "./ui/TailscalePage.hpp"
 #include "./ui/WlanPage.hpp"
 
 namespace esp_brookesia::apps
@@ -49,6 +50,7 @@ namespace esp_brookesia::apps
         enum class ActivePage {
             None,
             Wlan,
+            Tailscale,
             Sound,
             Display,
             Power,
@@ -74,6 +76,7 @@ namespace esp_brookesia::apps
         static Settings *_instance;
         lv_obj_t *page_root;
         lv_obj_t *wifi_value = nullptr;
+        lv_obj_t *tailscale_value = nullptr;
         lv_obj_t *sound_value = nullptr;
         lv_obj_t *display_value = nullptr;
         lv_obj_t *power_value = nullptr;

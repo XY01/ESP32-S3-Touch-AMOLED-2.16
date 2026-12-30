@@ -34,6 +34,7 @@ private:
     lv_obj_t *present_value = nullptr;
     lv_obj_t *wifi_value = nullptr;
     lv_obj_t *rssi_value = nullptr;
+    lv_obj_t *tailscale_value = nullptr;
     lv_timer_t *refresh_timer = nullptr;
 
     lv_style_t style_list = {};

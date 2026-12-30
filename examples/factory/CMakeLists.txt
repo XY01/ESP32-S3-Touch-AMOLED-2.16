@@ -19,3 +19,10 @@ if(TARGET __idf_espressif__esp-boost)
     target_compile_options(__idf_espressif__esp-boost PRIVATE
         "$<$<COMPILE_LANGUAGE:CXX>:-std=gnu++23>")
 endif()
+
+# MicroLink v2.3.0 triggers GCC 15 -Werror=stringop-truncation under -O2
+# (CONFIG_COMPILER_OPTIMIZATION_PERF) in intentional bounded strncpy() calls.
+if(TARGET __idf_camm2325__microlink)
+    target_compile_options(__idf_camm2325__microlink PRIVATE
+        "-Wno-error=stringop-truncation")
+endif()

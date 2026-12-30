@@ -6,6 +6,7 @@
 #include "Settings.hpp"
 #include "ui/SettingsUI.hpp"
 #include "system_status.hpp"
+#include "tailscale_service.hpp"
 #include "lvgl.h"
 #include "esp_brookesia.hpp"
 #include "esp_event.h"
@@ -148,17 +149,18 @@ namespace esp_brookesia::apps
 
         int index = 0;
         auto add = [&](ActivePage page, const void *icon, const char *title, const char *summary,
-                       lv_obj_t **value = nullptr) {
-            lv_obj_t *card = settings_ui::add_home_card(page_root, index++, icon, title, summary, value);
+                       lv_obj_t **value = nullptr, bool full_width = false) {
+            lv_obj_t *card = settings_ui::add_home_card(page_root, index++, icon, title, summary, value, 4, full_width);
             lv_obj_set_user_data(card, reinterpret_cast<void *>(static_cast<uintptr_t>(page)));
             lv_obj_add_event_cb(card, event_handler_cb, LV_EVENT_CLICKED, this);
         };
         add(ActivePage::Wlan, &WIFI, "WLAN", "--", &wifi_value);
+        add(ActivePage::Tailscale, LV_SYMBOL_LOOP, "Tailscale", "Off", &tailscale_value);
         add(ActivePage::Sound, &sound, "Sound", "--", &sound_value);
         add(ActivePage::Display, &backlights, "Display", "--", &display_value);
         add(ActivePage::Power, &battery, "Power", "--", &power_value);
         add(ActivePage::Storage, LV_SYMBOL_SD_CARD, "Storage", "microSD card");
-        add(ActivePage::About, &info, "About", "ESP32-S3");
+        add(ActivePage::About, &info, "About", "ESP32-S3-Touch-AMOLED-2.16", nullptr, true);
         refresh_summaries();
     }
 
@@ -175,6 +177,15 @@ namespace esp_brookesia::apps
         update(sound_value, text);
         snprintf(text, sizeof(text), "%d%% brightness", factory_display_brightness_get());
         update(display_value, text);
+
+        brookesia::tailscale_service::Snapshot ts = {};
+        if (!brookesia::tailscale_service::get_snapshot(ts)) {
+            update(tailscale_value, "Unavailable");
+        } else if (ts.state == brookesia::tailscale_service::State::CONNECTED && ts.vpn_ip_str[0] != '\0') {
+            update(tailscale_value, ts.vpn_ip_str);
+        } else {
+            update(tailscale_value, brookesia::tailscale_service::state_label(ts.state));
+        }
 
         brookesia::system_status::Snapshot status = {};
         if (!brookesia::system_status::get_snapshot(status)) {
@@ -200,7 +211,7 @@ namespace esp_brookesia::apps
             pending_page = ActivePage::None;
             lv_obj_delete(page_root);
             page_root = nullptr;
-            wifi_value = sound_value = display_value = power_value = nullptr;
+            wifi_value = tailscale_value = sound_value = display_value = power_value = nullptr;
         }
     }
 
@@ -234,6 +245,9 @@ namespace esp_brookesia::apps
         case ActivePage::Wlan:
             WlanPage::requestInstance(false, false)->run();
             break;
+        case ActivePage::Tailscale:
+            TailscalePage::requestInstance(false, false)->run();
+            break;
         case ActivePage::Sound:
             SoundPage::requestInstance(false, false)->run();
             break;
@@ -261,6 +275,9 @@ namespace esp_brookesia::apps
         {
         case ActivePage::Wlan:
             WlanPage::requestInstance(false, false)->close();
+            break;
+        case ActivePage::Tailscale:
+            TailscalePage::requestInstance(false, false)->close();
             break;
         case ActivePage::Sound:
             SoundPage::requestInstance(false, false)->close();
@@ -311,6 +328,9 @@ namespace esp_brookesia::apps
         ESP_UTILS_LOGD("Back");
         if (active_page == ActivePage::Wlan) {
             return WlanPage::requestInstance()->back();
+        }
+        if (active_page == ActivePage::Tailscale) {
+            return TailscalePage::requestInstance()->back();
         }
         if (active_page == ActivePage::Storage) {
             return StoragePage::requestInstance()->back();

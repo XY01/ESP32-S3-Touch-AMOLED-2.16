@@ -1,0 +1,5 @@
+version: 0.1.0
+description: On-demand Tailscale VPN service backed by MicroLink
+dependencies:
+  idf: ">=6.1,<6.2"
+  camm2325/microlink: "^2.3.0"

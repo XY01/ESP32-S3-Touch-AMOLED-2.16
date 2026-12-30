@@ -9,6 +9,7 @@
 #include "../Settings.hpp"
 #include "SettingsUI.hpp"
 #include "system_status.hpp"
+#include "tailscale_service.hpp"
 
 #ifdef ESP_UTILS_LOG_TAG
 #undef ESP_UTILS_LOG_TAG
@@ -119,6 +120,9 @@ bool PowerPage::run()
     rssi_value = getValueLabel(
         settings_ui::add_info_row(list, nullptr, "Signal", "--", style_row)
     );
+    tailscale_value = getValueLabel(
+        settings_ui::add_info_row(list, nullptr, "Tailscale", "Off", style_row)
+    );
 
     refreshValues();
     refresh_timer = lv_timer_create(refreshTimerCallback, 1000, this);
@@ -149,6 +153,7 @@ bool PowerPage::close()
         present_value = nullptr;
         wifi_value = nullptr;
         rssi_value = nullptr;
+        tailscale_value = nullptr;
         settings_ui::reset_list_styles(style_list, style_row, style_section, style_pressed);
     }
     return true;
@@ -206,6 +211,17 @@ void PowerPage::refreshValues()
     } else {
         lv_label_set_text(wifi_value, "Disconnected");
         lv_label_set_text(rssi_value, "--");
+    }
+
+    if (tailscale_value != nullptr) {
+        brookesia::tailscale_service::Snapshot ts = {};
+        if (!brookesia::tailscale_service::get_snapshot(ts)) {
+            lv_label_set_text(tailscale_value, "Unavailable");
+        } else if (ts.state == brookesia::tailscale_service::State::CONNECTED && ts.vpn_ip_str[0] != '\0') {
+            lv_label_set_text(tailscale_value, ts.vpn_ip_str);
+        } else {
+            lv_label_set_text(tailscale_value, brookesia::tailscale_service::state_label(ts.state));
+        }
     }
 }
 

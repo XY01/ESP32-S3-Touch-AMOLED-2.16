@@ -143,22 +143,29 @@ inline Confirmation create_confirmation(lv_obj_t *parent, const char *title, con
 }
 
 // Use the space assigned by Brookesia, which excludes a visible status bar.
-// Six large targets fit above the bottom swipe area without scrolling.
+// Four compact rows fit above the bottom swipe area without scrolling.
 inline lv_obj_t *add_home_card(lv_obj_t *page, int index, const void *icon,
-                               const char *title, const char *summary, lv_obj_t **value)
+                               const char *title, const char *summary, lv_obj_t **value,
+                               int rows = 4, bool full_width = false)
 {
-    constexpr lv_coord_t gap = 12;
-    const lv_coord_t width = (lv_obj_get_content_width(page) - 2 * PAGE_HORIZONTAL_MARGIN - gap) / 2;
-    const lv_coord_t height = (lv_obj_get_content_height(page) - CONTENT_TOP - CONTENT_BOTTOM_MARGIN - 2 * gap) / 3;
+    constexpr lv_coord_t gap = 10;
+    const lv_coord_t total_width = lv_obj_get_content_width(page) - 2 * PAGE_HORIZONTAL_MARGIN;
+    const lv_coord_t col_width = (total_width - gap) / 2;
+    const lv_coord_t width = full_width ? total_width : col_width;
+    const lv_coord_t height =
+        (lv_obj_get_content_height(page) - CONTENT_TOP - CONTENT_BOTTOM_MARGIN - (rows - 1) * gap) / rows;
+    const lv_coord_t title_offset_y = rows >= 4 ? -14 : -17;
+    const lv_coord_t detail_offset_y = rows >= 4 ? 15 : 19;
+
     lv_obj_t *card = lv_button_create(page);
     lv_obj_remove_style_all(card);
     lv_obj_set_size(card, width, height);
-    lv_obj_set_pos(card, PAGE_HORIZONTAL_MARGIN + (index % 2) * (width + gap),
+    lv_obj_set_pos(card, PAGE_HORIZONTAL_MARGIN + (full_width ? 0 : (index % 2) * (col_width + gap)),
                    CONTENT_TOP + (index / 2) * (height + gap));
     lv_obj_set_style_bg_opa(card, LV_OPA_COVER, LV_PART_MAIN);
     lv_obj_set_style_bg_color(card, lv_color_hex(COLOR_SURFACE), LV_PART_MAIN);
     lv_obj_set_style_bg_color(card, lv_color_hex(COLOR_SURFACE_PRESSED), LV_STATE_PRESSED);
-    lv_obj_set_style_radius(card, 18, LV_PART_MAIN);
+    lv_obj_set_style_radius(card, 16, LV_PART_MAIN);
     lv_obj_set_style_text_color(card, lv_color_hex(COLOR_PRIMARY_TEXT), LV_PART_MAIN);
 
     lv_obj_t *image;
@@ -167,26 +174,26 @@ inline lv_obj_t *add_home_card(lv_obj_t *page, int index, const void *icon,
         lv_label_set_text(image, static_cast<const char *>(icon));
         lv_obj_set_width(image, 32);
         lv_obj_set_style_text_align(image, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
-        lv_obj_set_style_text_font(image, &lv_font_montserrat_26, LV_PART_MAIN);
+        lv_obj_set_style_text_font(image, &lv_font_montserrat_24, LV_PART_MAIN);
         lv_obj_set_style_text_color(image, lv_color_hex(COLOR_ACCENT), LV_PART_MAIN);
     } else {
         image = lv_image_create(card);
         lv_image_set_src(image, icon);
     }
-    lv_obj_align(image, LV_ALIGN_LEFT_MID, 16, -17);
+    lv_obj_align(image, LV_ALIGN_LEFT_MID, 14, title_offset_y);
 
     lv_obj_t *name = lv_label_create(card);
     lv_label_set_text(name, title);
-    lv_obj_set_style_text_font(name, &lv_font_montserrat_24, LV_PART_MAIN);
-    lv_obj_align(name, LV_ALIGN_LEFT_MID, 60, -17);
+    lv_obj_set_style_text_font(name, rows >= 4 ? &lv_font_montserrat_22 : &lv_font_montserrat_24, LV_PART_MAIN);
+    lv_obj_align(name, LV_ALIGN_LEFT_MID, 56, title_offset_y);
 
     lv_obj_t *detail = lv_label_create(card);
     lv_obj_set_width(detail, width - 32);
-    lv_obj_set_style_text_font(detail, &lv_font_montserrat_20, LV_PART_MAIN);
+    lv_obj_set_style_text_font(detail, rows >= 4 ? &lv_font_montserrat_18 : &lv_font_montserrat_20, LV_PART_MAIN);
     lv_obj_set_style_text_color(detail, lv_color_hex(COLOR_SECONDARY_TEXT), LV_PART_MAIN);
     lv_label_set_long_mode(detail, LV_LABEL_LONG_MODE_DOTS);
     lv_label_set_text(detail, summary);
-    lv_obj_align(detail, LV_ALIGN_LEFT_MID, 18, 19);
+    lv_obj_align(detail, LV_ALIGN_LEFT_MID, 16, detail_offset_y);
     if (value != nullptr) {
         *value = detail;
     }

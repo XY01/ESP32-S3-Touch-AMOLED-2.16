@@ -32,6 +32,7 @@
 #include "rtc_service.h"
 #include "storage_service.h"
 #include "system_status.hpp"
+#include "tailscale_service.hpp"
 #include "ui_diagnostics.hpp"
 
 #ifdef ESP_UTILS_LOG_TAG
@@ -619,6 +620,13 @@ extern "C" void app_main(void)
     if (status_result != ESP_OK) {
         ESP_UTILS_LOGW(
             "Battery/Wi-Fi status monitor unavailable: %s", esp_err_to_name(status_result)
+        );
+    }
+
+    const esp_err_t tailscale_result = brookesia::tailscale_service::init();
+    if (tailscale_result != ESP_OK) {
+        ESP_UTILS_LOGW(
+            "Tailscale service unavailable: %s", esp_err_to_name(tailscale_result)
         );
     }
 

@@ -14,6 +14,7 @@ idf_component_register(
         VoiceRecorder
         storage_service
         system_status
+        tailscale_service
         ui_diagnostics
         usb_storage
 )

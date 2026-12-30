@@ -1,0 +1,104 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Waveshare
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+
+#include "esp_err.h"
+
+namespace brookesia::tailscale_service {
+
+enum class State : uint8_t {
+    OFF = 0,
+    STARTING,
+    WAITING_WIFI,
+    CONNECTING,
+    REGISTERING,
+    NEEDS_LOGIN,
+    CONNECTED,
+    RECONNECTING,
+    AUTH_FAILED,
+    STOPPING,
+    ERROR,
+};
+
+struct Config {
+    char auth_key[128] = {};
+    char device_name[48] = {};
+    bool auto_start = false;
+};
+
+struct Snapshot {
+    bool initialized = false;
+    bool enabled = false;
+    bool auto_start = false;
+    State state = State::OFF;
+    uint32_t vpn_ip = 0;
+    char vpn_ip_str[16] = {};
+    char device_name[48] = {};
+    bool has_auth_key = false;
+    char auth_key_hint[24] = {};
+    char auth_url[256] = {};
+    int peer_count = 0;
+    int direct_peer_count = 0;
+    char status_detail[64] = {};
+};
+
+/**
+ * Initialize Tailscale service settings and Wi-Fi/IP event listeners.
+ *
+ * Loads NVS-persisted configuration without allocating MicroLink or spawning
+ * VPN tasks unless auto_start was explicitly enabled by the user.
+ */
+esp_err_t init();
+
+/**
+ * Enable or disable on-demand Tailscale connectivity.
+ *
+ * Non-blocking: starts or stops MicroLink asynchronously on a transient
+ * lifecycle worker so LVGL callbacks never block.
+ */
+esp_err_t set_enabled(bool enabled);
+
+/** Return a thread-safe snapshot of current Tailscale state and settings. */
+bool get_snapshot(Snapshot &snapshot);
+
+/** Return the current NVS-persisted configuration (including auth key). */
+esp_err_t get_config(Config &config);
+
+/**
+ * Persist a Tailscale auth key in NVS (namespace "tailscale").
+ * Passing nullptr or an empty string clears the stored key (enabling
+ * interactive login URL / QR code registration).
+ */
+esp_err_t set_auth_key(const char *auth_key);
+
+/**
+ * Persist a custom device hostname in NVS.
+ * Passing nullptr or an empty string reverts to the default MAC-based name.
+ */
+esp_err_t set_device_name(const char *device_name);
+
+/** Persist whether Tailscale starts automatically on boot (default false). */
+esp_err_t set_auto_start(bool auto_start);
+
+/**
+ * Import auth_key and/or device_name from /sdcard/tailscale.cfg or
+ * /sdcard/tailscale_key.txt into NVS.
+ */
+esp_err_t import_config_from_sd(char *summary, size_t summary_size);
+
+/**
+ * Stop Tailscale (if active) and erase MicroLink's stored node keys and peer
+ * cache via microlink_factory_reset(). Does not erase the saved auth key.
+ */
+esp_err_t reset_keys();
+
+/** Short human-readable label for a State value. */
+const char *state_label(State state);
+
+} // namespace brookesia::tailscale_service
