@@ -54,6 +54,7 @@ extern "C" {
 typedef enum {
     AUDIO_OWNER_NONE = 0,
     AUDIO_OWNER_SPEC_ANALYZER,
+    AUDIO_OWNER_VOICE_RECORDER,
     AUDIO_OWNER_DIAGNOSTICS,
     AUDIO_OWNER_MAX,
 } audio_owner_t;

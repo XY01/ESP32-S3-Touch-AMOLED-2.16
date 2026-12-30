@@ -11,6 +11,7 @@ idf_component_register(
         rtc_service
         Settings
         SpecAnalyzer
+        VoiceRecorder
         storage_service
         system_status
         ui_diagnostics

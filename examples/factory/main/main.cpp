@@ -27,6 +27,7 @@
 #include "Motion.hpp"
 #include "Settings.hpp"
 #include "SpecAnalyzer.hpp"
+#include "VoiceRecorder.hpp"
 #include "audio_session.h"
 #include "rtc_service.h"
 #include "storage_service.h"
@@ -582,6 +583,7 @@ extern "C" void app_main(void)
         {"Gallery",    []() -> systems::base::App * { return Gallery::requestInstance(); }},
         {"Motion",     []() -> systems::base::App * { return Motion::requestInstance(); }},
         {"Spectrum",   []() -> systems::base::App * { return SpecAnalyzer::requestInstance(); }},
+        {"Recorder",   []() -> systems::base::App * { return VoiceRecorder::requestInstance(); }},
         {"Settings",   []() -> systems::base::App * { return Settings::requestInstance(); }},
     };
     for (size_t i = 0; i < std::size(shortcuts); ++i) {

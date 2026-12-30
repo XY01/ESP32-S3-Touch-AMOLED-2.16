@@ -56,6 +56,8 @@ const char *audio_owner_name(audio_owner_t owner)
         return "None";
     case AUDIO_OWNER_SPEC_ANALYZER:
         return "SpecAnalyzer";
+    case AUDIO_OWNER_VOICE_RECORDER:
+        return "VoiceRecorder";
     case AUDIO_OWNER_DIAGNOSTICS:
         return "Diagnostics";
     case AUDIO_OWNER_MAX:
