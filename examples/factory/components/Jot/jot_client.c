@@ -34,6 +34,7 @@ static const char *MEM_TAG = "jot_mem";
 #define JOT_HTTP_RX_BUF_SIZE        4096
 #define JOT_HTTP_TX_BUF_SIZE        2048
 #define JOT_RESP_BUF_SIZE           (16 * 1024)
+#define JOT_BOT_RESP_BUF_SIZE       (64 * 1024)
 #define JOT_UPLOAD_SLICE_BYTES      4096
 #define JOT_HTTP_TIMEOUT_MS         20000
 #define JOT_PEER_TIMEOUT_MS         15000
@@ -985,6 +986,8 @@ esp_err_t jot_client_transcribe_wav(
     void *progress_ctx,
     char *out_text,
     size_t out_text_size,
+    char *out_job_id,
+    size_t out_job_id_size,
     bool *out_empty_speech,
     int *out_http_status,
     char *out_error,
@@ -992,6 +995,9 @@ esp_err_t jot_client_transcribe_wav(
 {
     if (out_text && out_text_size > 0) {
         out_text[0] = '\0';
+    }
+    if (out_job_id && out_job_id_size > 0) {
+        out_job_id[0] = '\0';
     }
     if (out_empty_speech) {
         *out_empty_speech = false;
@@ -1154,6 +1160,9 @@ esp_err_t jot_client_transcribe_wav(
         goto cleanup;
     }
     json_copy_id(root, "id", job_id, sizeof(job_id));
+    if (out_job_id && out_job_id_size > 0 && job_id[0]) {
+        strlcpy(out_job_id, job_id, out_job_id_size);
+    }
     json_copy_str(root, "status", job_status, sizeof(job_status));
     if (strcmp(job_status, "done") == 0) {
         json_copy_str(root, "text", out_text, out_text_size);
@@ -1455,7 +1464,6 @@ esp_err_t jot_client_undo_outcome(
     free(resp_buf);
     return err;
 }
-
 esp_err_t jot_client_keep_note(
     jot_client_t *client,
     const jot_config_t *cfg,
@@ -1487,6 +1495,443 @@ esp_err_t jot_client_keep_note(
         *out_http_status = status;
     }
     if (err == ESP_OK && status != 200 && status != 204) {
+        format_http_error(status, resp_buf, out_error, out_error_size);
+        err = ESP_FAIL;
+    }
+    free(resp_buf);
+    return err;
+}
+
+static bool json_copy_bool(const cJSON *obj, const char *key, bool def)
+{
+    if (!obj || !key) {
+        return def;
+    }
+    const cJSON *item = cJSON_GetObjectItemCaseSensitive(obj, key);
+    if (!item) {
+        return def;
+    }
+    if (cJSON_IsBool(item)) {
+        return cJSON_IsTrue(item);
+    }
+    return def;
+}
+
+static int json_copy_int(const cJSON *obj, const char *key, int def)
+{
+    if (!obj || !key) {
+        return def;
+    }
+    const cJSON *item = cJSON_GetObjectItemCaseSensitive(obj, key);
+    if (item && cJSON_IsNumber(item)) {
+        return item->valueint;
+    }
+    return def;
+}
+
+static void url_encode_query_value(const char *src, char *dst, size_t dst_size)
+{
+    static const char HEX[] = "0123456789ABCDEF";
+    if (!dst || dst_size == 0) {
+        return;
+    }
+    size_t j = 0;
+    if (src) {
+        for (size_t i = 0; src[i] && j + 1 < dst_size; ++i) {
+            const unsigned char c = (unsigned char)src[i];
+            if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
+                dst[j++] = (char)c;
+            } else {
+                if (j + 3 >= dst_size) {
+                    break;
+                }
+                dst[j++] = '%';
+                dst[j++] = HEX[(c >> 4) & 0x0Fu];
+                dst[j++] = HEX[c & 0x0Fu];
+            }
+        }
+    }
+    dst[j] = '\0';
+}
+
+static void parse_bot_info(const cJSON *bot_obj, jot_bot_state_t *out)
+{
+    if (!cJSON_IsObject(bot_obj) || !out) {
+        return;
+    }
+    json_copy_id(bot_obj, "id", out->bot_id, sizeof(out->bot_id));
+    json_copy_str(bot_obj, "handle", out->bot_handle, sizeof(out->bot_handle));
+    json_copy_str(bot_obj, "display_name", out->bot_display_name, sizeof(out->bot_display_name));
+}
+
+static void parse_bot_state_obj(const cJSON *obj, jot_bot_state_t *out)
+{
+    if (!cJSON_IsObject(obj) || !out) {
+        return;
+    }
+    memset(out, 0, sizeof(*out));
+    out->enabled = json_copy_bool(obj, "enabled", true);
+    parse_bot_info(cJSON_GetObjectItemCaseSensitive(obj, "bot"), out);
+    json_copy_str(obj, "state", out->state, sizeof(out->state));
+    json_copy_str(obj, "line", out->line, sizeof(out->line));
+    out->needs = json_copy_int(obj, "needs", 0);
+    out->unread = json_copy_int(obj, "unread", 0);
+    out->open_turns = json_copy_int(obj, "open_turns", 0);
+    if (out->needs < 0) {
+        out->needs = 0;
+    }
+    if (out->unread < 0) {
+        out->unread = 0;
+    }
+    if (out->open_turns < 0) {
+        out->open_turns = 0;
+    }
+}
+
+static bool parse_bot_message_obj(const cJSON *item, jot_bot_message_t *out)
+{
+    if (!cJSON_IsObject(item) || !out) {
+        return false;
+    }
+    memset(out, 0, sizeof(*out));
+    json_copy_id(item, "id", out->id, sizeof(out->id));
+    if (!out->id[0]) {
+        return false;
+    }
+    json_copy_id(item, "at", out->at, sizeof(out->at));
+    out->mine = json_copy_bool(item, "mine", false);
+    out->answered = json_copy_bool(item, "answered", false);
+    json_copy_str(item, "kind", out->kind, sizeof(out->kind));
+    if (!out->kind[0]) {
+        strlcpy(out->kind, "message", sizeof(out->kind));
+    }
+    json_copy_str(item, "body", out->body, sizeof(out->body));
+    json_copy_id(item, "reply_to_id", out->reply_to_id, sizeof(out->reply_to_id));
+    if (!out->reply_to_id[0]) {
+        json_copy_id(item, "reply_to", out->reply_to_id, sizeof(out->reply_to_id));
+    }
+    json_copy_id(item, "turn_id", out->turn_id, sizeof(out->turn_id));
+
+    const cJSON *opts = cJSON_GetObjectItemCaseSensitive(item, "options");
+    if (cJSON_IsArray(opts)) {
+        const cJSON *opt = NULL;
+        cJSON_ArrayForEach(opt, opts) {
+            if (out->option_count >= JOT_BOT_MAX_OPTIONS) {
+                break;
+            }
+            char *dst = out->options[out->option_count];
+            dst[0] = '\0';
+            if (cJSON_IsString(opt) && opt->valuestring) {
+                strlcpy(dst, opt->valuestring, JOT_BOT_OPT_MAX);
+            } else if (cJSON_IsObject(opt)) {
+                json_copy_str(opt, "label", dst, JOT_BOT_OPT_MAX);
+                if (!dst[0]) {
+                    json_copy_str(opt, "text", dst, JOT_BOT_OPT_MAX);
+                }
+                if (!dst[0]) {
+                    json_copy_str(opt, "body", dst, JOT_BOT_OPT_MAX);
+                }
+                if (!dst[0]) {
+                    json_copy_str(opt, "title", dst, JOT_BOT_OPT_MAX);
+                }
+            }
+            if (dst[0]) {
+                out->option_count++;
+            }
+        }
+    }
+    return true;
+}
+
+esp_err_t jot_client_bot_get_state(
+    jot_client_t *client,
+    const jot_config_t *cfg,
+    const volatile bool *abort_flag,
+    jot_bot_state_t *out_state,
+    int *out_http_status,
+    char *out_error,
+    size_t out_error_size)
+{
+    if (out_http_status) {
+        *out_http_status = 0;
+    }
+    if (!client || !cfg || !out_state) {
+        set_error(out_error, out_error_size, "Invalid bot state request");
+        return ESP_ERR_INVALID_ARG;
+    }
+    memset(out_state, 0, sizeof(*out_state));
+
+    char *resp_buf = (char *)psram_malloc(4096);
+    if (!resp_buf) {
+        set_error(out_error, out_error_size, "Out of memory");
+        return ESP_ERR_NO_MEM;
+    }
+
+    int status = 0;
+    esp_err_t err = execute_simple_request(
+        client, cfg, HTTP_METHOD_GET, "/api/bot/state", NULL, NULL, 0,
+        abort_flag, NULL, NULL, resp_buf, 4096,
+        &status, out_error, out_error_size);
+    if (out_http_status) {
+        *out_http_status = status;
+    }
+    if (err != ESP_OK) {
+        free(resp_buf);
+        return err;
+    }
+    if (status != 200) {
+        format_http_error(status, resp_buf, out_error, out_error_size);
+        free(resp_buf);
+        return ESP_FAIL;
+    }
+
+    cJSON *root = cJSON_Parse(resp_buf);
+    free(resp_buf);
+    if (!root) {
+        set_error(out_error, out_error_size, "Invalid bot state JSON");
+        return ESP_FAIL;
+    }
+    parse_bot_state_obj(root, out_state);
+    cJSON_Delete(root);
+    return ESP_OK;
+}
+
+esp_err_t jot_client_bot_get_chat(
+    jot_client_t *client,
+    const jot_config_t *cfg,
+    int limit,
+    const char *before_at,
+    const volatile bool *abort_flag,
+    jot_bot_message_t *out_msgs,
+    size_t max_msgs,
+    jot_bot_chat_page_t *out_page,
+    int *out_http_status,
+    char *out_error,
+    size_t out_error_size)
+{
+    if (out_http_status) {
+        *out_http_status = 0;
+    }
+    if (!client || !cfg || !out_page) {
+        set_error(out_error, out_error_size, "Invalid bot chat request");
+        return ESP_ERR_INVALID_ARG;
+    }
+    memset(out_page, 0, sizeof(*out_page));
+    if (limit <= 0) {
+        limit = 20;
+    } else if (limit > 40) {
+        limit = 40;
+    }
+
+    char path[200];
+    if (before_at && before_at[0]) {
+        char enc[128];
+        url_encode_query_value(before_at, enc, sizeof(enc));
+        snprintf(path, sizeof(path), "/api/bot/chat?limit=%d&before=%s", limit, enc);
+    } else {
+        snprintf(path, sizeof(path), "/api/bot/chat?limit=%d", limit);
+    }
+
+    char *resp_buf = (char *)psram_malloc(JOT_BOT_RESP_BUF_SIZE);
+    if (!resp_buf) {
+        set_error(out_error, out_error_size, "Out of memory");
+        return ESP_ERR_NO_MEM;
+    }
+
+    int status = 0;
+    esp_err_t err = execute_simple_request(
+        client, cfg, HTTP_METHOD_GET, path, NULL, NULL, 0,
+        abort_flag, NULL, NULL, resp_buf, JOT_BOT_RESP_BUF_SIZE,
+        &status, out_error, out_error_size);
+    if (out_http_status) {
+        *out_http_status = status;
+    }
+    if (err != ESP_OK) {
+        free(resp_buf);
+        return err;
+    }
+    if (status != 200) {
+        format_http_error(status, resp_buf, out_error, out_error_size);
+        free(resp_buf);
+        return ESP_FAIL;
+    }
+
+    cJSON *root = cJSON_Parse(resp_buf);
+    if (!root) {
+        ESP_LOGW(TAG, "Failed parsing /api/bot/chat JSON (len=%u)", (unsigned)strlen(resp_buf));
+        free(resp_buf);
+        set_error(out_error, out_error_size, "Invalid bot chat JSON");
+        return ESP_FAIL;
+    }
+    free(resp_buf);
+
+    json_copy_id(root, "chat_id", out_page->chat_id, sizeof(out_page->chat_id));
+    out_page->has_more = json_copy_bool(root, "has_more", false);
+    out_page->unread = json_copy_int(root, "unread", 0);
+    if (out_page->unread < 0) {
+        out_page->unread = 0;
+    }
+
+    const cJSON *st = cJSON_GetObjectItemCaseSensitive(root, "state");
+    if (cJSON_IsObject(st)) {
+        parse_bot_state_obj(st, &out_page->state);
+        out_page->has_state = true;
+    } else if (cJSON_IsObject(cJSON_GetObjectItemCaseSensitive(root, "bot"))) {
+        parse_bot_info(cJSON_GetObjectItemCaseSensitive(root, "bot"), &out_page->state);
+        out_page->state.enabled = true;
+        out_page->state.unread = out_page->unread;
+    }
+    const cJSON *top_bot = cJSON_GetObjectItemCaseSensitive(root, "bot");
+    if (cJSON_IsObject(top_bot) && !out_page->state.bot_display_name[0]) {
+        parse_bot_info(top_bot, &out_page->state);
+    }
+
+    const cJSON *items = cJSON_GetObjectItemCaseSensitive(root, "items");
+    if (cJSON_IsArray(items)) {
+        const cJSON *item = NULL;
+        cJSON_ArrayForEach(item, items) {
+            if (!cJSON_IsObject(item)) {
+                continue;
+            }
+            char item_at[JOT_BOT_AT_MAX] = {};
+            json_copy_id(item, "at", item_at, sizeof(item_at));
+            if (item_at[0] && (!out_page->oldest_at[0] || strcmp(item_at, out_page->oldest_at) < 0)) {
+                strlcpy(out_page->oldest_at, item_at, sizeof(out_page->oldest_at));
+            }
+            char type[24] = {};
+            json_copy_str(item, "type", type, sizeof(type));
+            if (strcmp(type, "message") != 0) {
+                continue;
+            }
+            if (out_msgs && out_page->msg_count < max_msgs) {
+                if (parse_bot_message_obj(item, &out_msgs[out_page->msg_count])) {
+                    out_page->msg_count++;
+                }
+            }
+        }
+    }
+
+    cJSON_Delete(root);
+    return ESP_OK;
+}
+
+esp_err_t jot_client_bot_send_message(
+    jot_client_t *client,
+    const jot_config_t *cfg,
+    const char *body,
+    bool spoken,
+    const char *transcription_id,
+    const char *reply_to,
+    const volatile bool *abort_flag,
+    jot_bot_message_t *out_msg,
+    int *out_http_status,
+    char *out_error,
+    size_t out_error_size)
+{
+    if (out_http_status) {
+        *out_http_status = 0;
+    }
+    if (!client || !cfg || !body || is_blank_string(body)) {
+        set_error(out_error, out_error_size, "Message is empty");
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (out_msg) {
+        memset(out_msg, 0, sizeof(*out_msg));
+    }
+
+    cJSON *payload = cJSON_CreateObject();
+    if (!payload) {
+        set_error(out_error, out_error_size, "Out of memory");
+        return ESP_ERR_NO_MEM;
+    }
+    cJSON_AddStringToObject(payload, "body", body);
+    cJSON_AddBoolToObject(payload, "spoken", spoken);
+    if (transcription_id && transcription_id[0]) {
+        cJSON_AddStringToObject(payload, "transcription_id", transcription_id);
+    }
+    if (reply_to && reply_to[0]) {
+        cJSON_AddStringToObject(payload, "reply_to", reply_to);
+    }
+    cJSON *ctx_arr = cJSON_CreateArray();
+    if (ctx_arr) {
+        cJSON_AddItemToObject(payload, "context", ctx_arr);
+    }
+    char *json_body = cJSON_PrintUnformatted(payload);
+    cJSON_Delete(payload);
+
+    char *resp_buf = (char *)psram_malloc(8192);
+    if (!json_body || !resp_buf) {
+        cJSON_free(json_body);
+        free(resp_buf);
+        set_error(out_error, out_error_size, "Out of memory");
+        return ESP_ERR_NO_MEM;
+    }
+
+    int status = 0;
+    esp_err_t err = execute_simple_request(
+        client, cfg, HTTP_METHOD_POST, "/api/bot/chat/messages", "application/json",
+        json_body, strlen(json_body), abort_flag, NULL, NULL,
+        resp_buf, 8192, &status, out_error, out_error_size);
+    cJSON_free(json_body);
+    if (out_http_status) {
+        *out_http_status = status;
+    }
+    if (err != ESP_OK) {
+        free(resp_buf);
+        return err;
+    }
+    if (status != 200 && status != 201) {
+        format_http_error(status, resp_buf, out_error, out_error_size);
+        free(resp_buf);
+        return ESP_FAIL;
+    }
+
+    if (out_msg && resp_buf[0]) {
+        cJSON *root = cJSON_Parse(resp_buf);
+        if (root) {
+            const cJSON *msg_obj = cJSON_GetObjectItemCaseSensitive(root, "message");
+            if (!cJSON_IsObject(msg_obj)) {
+                msg_obj = root;
+            }
+            (void)parse_bot_message_obj(msg_obj, out_msg);
+            cJSON_Delete(root);
+        }
+    }
+    free(resp_buf);
+    return ESP_OK;
+}
+
+esp_err_t jot_client_bot_mark_read(
+    jot_client_t *client,
+    const jot_config_t *cfg,
+    const volatile bool *abort_flag,
+    int *out_http_status,
+    char *out_error,
+    size_t out_error_size)
+{
+    if (out_http_status) {
+        *out_http_status = 0;
+    }
+    if (!client || !cfg) {
+        set_error(out_error, out_error_size, "Invalid mark-read request");
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    char *resp_buf = (char *)psram_malloc(2048);
+    if (!resp_buf) {
+        set_error(out_error, out_error_size, "Out of memory");
+        return ESP_ERR_NO_MEM;
+    }
+
+    int status = 0;
+    esp_err_t err = execute_simple_request(
+        client, cfg, HTTP_METHOD_POST, "/api/bot/chat/read", NULL, NULL, 0,
+        abort_flag, NULL, NULL, resp_buf, 2048,
+        &status, out_error, out_error_size);
+    if (out_http_status) {
+        *out_http_status = status;
+    }
+    if (err == ESP_OK && status != 200 && status != 201 && status != 204) {
         format_http_error(status, resp_buf, out_error, out_error_size);
         err = ESP_FAIL;
     }

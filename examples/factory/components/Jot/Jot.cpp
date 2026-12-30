@@ -308,6 +308,7 @@ bool Jot::resume(void)
         lv_timer_resume(_timer);
     }
     _rendered_once = false;
+    _bot_last_poll_tick = 0;
     return true;
 }
 
@@ -319,6 +320,29 @@ bool Jot::back(void)
     }
     if (_cfg_overlay != nullptr) {
         hideConfigSheet();
+        return true;
+    }
+    if (_bot_overlay != nullptr) {
+        if (_bot_snap != nullptr) {
+            switch (_bot_snap->composer) {
+            case JOT_BOT_UI_RECORDING:
+                jot_backend_bot_record_cancel();
+                return true;
+            case JOT_BOT_UI_TRANSCRIBING:
+            case JOT_BOT_UI_SENDING:
+                jot_backend_bot_cancel_op();
+                return true;
+            case JOT_BOT_UI_REVIEW:
+            case JOT_BOT_UI_ERROR_TRANSCRIBE:
+            case JOT_BOT_UI_ERROR_SEND:
+                jot_backend_bot_discard_draft();
+                return true;
+            case JOT_BOT_UI_IDLE:
+            default:
+                break;
+            }
+        }
+        hideBotView();
         return true;
     }
     if (_recent_overlay != nullptr) {
@@ -392,7 +416,7 @@ void Jot::createUi(void)
     lv_obj_clear_flag(header, LV_OBJ_FLAG_SCROLLABLE);
 
     _back_btn = make_btn(
-        header, 40, 40, COL_CARD, COL_BORDER, LV_SYMBOL_LEFT,
+        header, 38, 40, COL_CARD, COL_BORDER, LV_SYMBOL_LEFT,
         COL_TEXT, &lv_font_montserrat_18, header_back_cb, this);
     lv_obj_set_pos(_back_btn, 8, 8);
     lv_obj_set_ext_click_area(_back_btn, 4);
@@ -401,30 +425,24 @@ void Jot::createUi(void)
     lv_label_set_text(title, "Jot");
     lv_obj_set_style_text_font(title, &lv_font_montserrat_22, LV_PART_MAIN);
     lv_obj_set_style_text_color(title, lv_color_hex(COL_TEXT), LV_PART_MAIN);
-    lv_obj_align(title, LV_ALIGN_LEFT_MID, 54, 0);
+    lv_obj_align(title, LV_ALIGN_LEFT_MID, 52, 0);
 
-    lv_obj_t *badge = lv_obj_create(header);
-    lv_obj_remove_style_all(badge);
-    lv_obj_set_size(badge, 46, 22);
-    lv_obj_set_style_radius(badge, 7, LV_PART_MAIN);
-    lv_obj_set_style_bg_color(badge, lv_color_hex(0x1A2433), LV_PART_MAIN);
-    lv_obj_set_style_bg_opa(badge, LV_OPA_COVER, LV_PART_MAIN);
-    lv_obj_align(badge, LV_ALIGN_LEFT_MID, 96, 1);
-    lv_obj_t *badge_lbl = lv_label_create(badge);
-    lv_label_set_text(badge_lbl, "brad");
-    lv_obj_set_style_text_font(badge_lbl, &lv_font_montserrat_14, LV_PART_MAIN);
-    lv_obj_set_style_text_color(badge_lbl, lv_color_hex(COL_MUTED), LV_PART_MAIN);
-    lv_obj_center(badge_lbl);
+    _bot_btn = make_btn(
+        header, 84, 36, 0x13283A, 0x265475, "BBot",
+        COL_CYAN, &lv_font_montserrat_14, bot_btn_cb, this);
+    lv_obj_set_pos(_bot_btn, 96, 10);
+    lv_obj_set_ext_click_area(_bot_btn, 3);
+    _bot_btn_label = lv_obj_get_child(_bot_btn, 0);
 
     _recent_btn = make_btn(
         header, 88, 36, COL_CARD, COL_BORDER, "Recent",
         COL_TEXT, &lv_font_montserrat_14, recent_btn_cb, this);
-    lv_obj_set_pos(_recent_btn, 192, 10);
+    lv_obj_set_pos(_recent_btn, 188, 10);
     _recent_btn_label = lv_obj_get_child(_recent_btn, 0);
 
     _ts_pill = lv_button_create(header);
-    lv_obj_set_size(_ts_pill, 136, 36);
-    lv_obj_set_pos(_ts_pill, 288, 10);
+    lv_obj_set_size(_ts_pill, 138, 36);
+    lv_obj_set_pos(_ts_pill, 284, 10);
     lv_obj_set_style_radius(_ts_pill, 18, LV_PART_MAIN);
     lv_obj_set_style_bg_color(_ts_pill, lv_color_hex(COL_CARD), LV_PART_MAIN);
     lv_obj_set_style_bg_opa(_ts_pill, LV_OPA_COVER, LV_PART_MAIN);
@@ -512,6 +530,29 @@ void Jot::destroyUi(void)
     _recent_dirty = false;
     _last_recent_btn_count = 255;
 
+    _bot_overlay = nullptr;
+    _bot_status_dot = nullptr;
+    _bot_title_label = nullptr;
+    _bot_state_pill = nullptr;
+    _bot_state_pill_label = nullptr;
+    _bot_line_label = nullptr;
+    _bot_refresh_btn = nullptr;
+    _bot_list = nullptr;
+    _bot_composer = nullptr;
+    _bot_timer_label = nullptr;
+    _bot_stage_label = nullptr;
+    _bot_progress_bar = nullptr;
+    for (size_t i = 0; i < BOT_WAVE_BAR_COUNT; ++i) {
+        _bot_wave_bars[i] = nullptr;
+    }
+    free(_bot_msgs);
+    _bot_msgs = nullptr;
+    free(_bot_snap);
+    _bot_snap = nullptr;
+    _bot_msg_count = 0;
+    _bot_rendered_once = false;
+    _last_bot_badge_key = -999;
+
     _cfg_overlay = nullptr;
     _cfg_ts_switch = nullptr;
     _cfg_ts_val = nullptr;
@@ -536,6 +577,8 @@ void Jot::destroyUi(void)
         _root = nullptr;
     }
     _back_btn = nullptr;
+    _bot_btn = nullptr;
+    _bot_btn_label = nullptr;
     _recent_btn = nullptr;
     _recent_btn_label = nullptr;
     _ts_pill = nullptr;
@@ -675,6 +718,13 @@ void Jot::rebuildView(const jot_snapshot_t &snap)
             lv_obj_add_state(_recent_btn, LV_STATE_DISABLED);
         } else {
             lv_obj_clear_state(_recent_btn, LV_STATE_DISABLED);
+        }
+    }
+    if (_bot_btn != nullptr) {
+        if (snap.state == JOT_STATE_RECORDING) {
+            lv_obj_add_state(_bot_btn, LV_STATE_DISABLED);
+        } else {
+            lv_obj_clear_state(_bot_btn, LV_STATE_DISABLED);
         }
     }
 
@@ -1281,6 +1331,28 @@ void Jot::updateLiveWidgets(const jot_snapshot_t &snap)
         lv_label_set_text(_recent_btn_label, rbuf);
     }
 
+    if (_bot_btn_label != nullptr) {
+        const int badge_key = snap.bot_state_valid
+                                  ? (snap.bot_unread > 0 ? (1000 + snap.bot_unread)
+                                                         : (snap.bot_needs > 0 ? -1 : 0))
+                                  : -2;
+        if (badge_key != _last_bot_badge_key) {
+            _last_bot_badge_key = badge_key;
+            char bbuf[20];
+            if (snap.bot_state_valid && snap.bot_unread > 0) {
+                snprintf(bbuf, sizeof(bbuf), "BBot %d", snap.bot_unread);
+                lv_obj_set_style_text_color(_bot_btn_label, lv_color_hex(COL_CYAN), LV_PART_MAIN);
+            } else if (snap.bot_state_valid && snap.bot_needs > 0) {
+                strlcpy(bbuf, "BBot !", sizeof(bbuf));
+                lv_obj_set_style_text_color(_bot_btn_label, lv_color_hex(COL_AMBER), LV_PART_MAIN);
+            } else {
+                strlcpy(bbuf, "BBot", sizeof(bbuf));
+                lv_obj_set_style_text_color(_bot_btn_label, lv_color_hex(COL_CYAN), LV_PART_MAIN);
+            }
+            lv_label_set_text(_bot_btn_label, bbuf);
+        }
+    }
+
     if (snap.state == JOT_STATE_IDLE && _idle_health_dot != nullptr && _idle_health_label != nullptr) {
         uint32_t dot_col = COL_DIM;
         char htxt[96];
@@ -1565,16 +1637,7 @@ void Jot::hideConfigSheet(void)
 {
     if (_cfg_overlay != nullptr) {
         lv_obj_del(_cfg_overlay);
-        _recent_overlay = nullptr;
-    _recent_content = nullptr;
-    free(_recent_entries);
-    _recent_entries = nullptr;
-    _recent_entry_count = 0;
-    _recent_selected_seq = 0;
-    _recent_dirty = false;
-    _last_recent_btn_count = 255;
-
-    _cfg_overlay = nullptr;
+        _cfg_overlay = nullptr;
         _cfg_ts_switch = nullptr;
         _cfg_ts_val = nullptr;
         _cfg_health_val = nullptr;
@@ -2112,6 +2175,10 @@ void Jot::submitKeyboard(void)
         jot_backend_update_transcript(txt);
     } else if (mode == KbMode::Host) {
         (void)jot_backend_save_server(txt, 0, nullptr);
+    } else if (mode == KbMode::BotDraft) {
+        const bool keep_spoken = (_bot_snap != nullptr && _bot_snap->draft_spoken &&
+                                  _bot_snap->draft_text[0] != '\0');
+        jot_backend_bot_update_draft(txt, keep_spoken);
     }
     hideKeyboard();
     refreshConfigSheet();
@@ -2137,6 +2204,39 @@ void Jot::timer_cb(lv_timer_t *timer)
     }
 
     const uint32_t now = lv_tick_get();
+    if (self->_bot_overlay != nullptr && self->_bot_snap != nullptr) {
+        jot_backend_bot_get_snapshot(self->_bot_snap);
+        if (!self->_bot_rendered_once || self->_bot_snap->state_rev != self->_bot_rendered_state_rev) {
+            self->updateBotHeader(*self->_bot_snap);
+            self->_bot_rendered_state_rev = self->_bot_snap->state_rev;
+        }
+        if (!self->_bot_rendered_once || self->_bot_snap->msgs_rev != self->_bot_rendered_msgs_rev) {
+            self->rebuildBotMessages(*self->_bot_snap);
+            self->_bot_rendered_msgs_rev = self->_bot_snap->msgs_rev;
+        }
+        if (!self->_bot_rendered_once || self->_bot_snap->composer_rev != self->_bot_rendered_composer_rev) {
+            self->rebuildBotComposer(*self->_bot_snap);
+            self->_bot_rendered_composer_rev = self->_bot_snap->composer_rev;
+        }
+        self->_bot_rendered_once = true;
+        self->updateBotLiveWidgets(*self->_bot_snap);
+
+        const uint32_t poll_ms = (self->_bot_snap->has_state && self->_bot_snap->state.open_turns > 0)
+                                     ? 3000u
+                                     : 20000u;
+        const bool busy = (self->_bot_snap->composer == JOT_BOT_UI_RECORDING ||
+                           self->_bot_snap->composer == JOT_BOT_UI_TRANSCRIBING ||
+                           self->_bot_snap->composer == JOT_BOT_UI_SENDING ||
+                           self->_bot_snap->loading_initial ||
+                           self->_bot_snap->loading_older ||
+                           self->_bot_snap->loading_recent);
+        if (!busy && self->_snap->has_token &&
+                (self->_bot_last_poll_tick == 0 || (now - self->_bot_last_poll_tick) >= poll_ms)) {
+            self->_bot_last_poll_tick = now;
+            jot_backend_bot_poll_state();
+        }
+    }
+
     if (now - self->_last_ts_poll_tick >= 500) {
         self->_last_ts_poll_tick = now;
         self->updateTopStatus();
@@ -2444,6 +2544,903 @@ void Jot::kb_event_cb(lv_event_t *e)
         self->submitKeyboard();
     } else if (code == LV_EVENT_CANCEL) {
         self->hideKeyboard();
+    }
+}
+
+/* ==================== BBot Chat UI ==================== */
+
+namespace {
+
+void format_bot_time_short(const char *at, char *out, size_t out_size)
+{
+    out[0] = '\0';
+    if (!at || !at[0]) {
+        return;
+    }
+    /* Match ISO-8601 HH:MM (e.g. 2026-12-31T10:15:22Z) */
+    const char *t = strchr(at, 'T');
+    if (t && strlen(t) >= 6 && t[3] == ':') {
+        snprintf(out, out_size, "%.5s", t + 1);
+        return;
+    }
+    /* Match "YYYY-MM-DD HH:MM..." */
+    const char *sp = strchr(at, ' ');
+    if (sp && strlen(sp) >= 6 && sp[3] == ':') {
+        snprintf(out, out_size, "%.5s", sp + 1);
+        return;
+    }
+}
+
+uint32_t bot_state_color(const char *state)
+{
+    if (!state || !state[0] || strcmp(state, "idle") == 0) {
+        return COL_GREEN;
+    }
+    if (strcmp(state, "working") == 0 || strcmp(state, "asks") == 0 ||
+            strcmp(state, "thinking") == 0 || strcmp(state, "running") == 0) {
+        return COL_AMBER;
+    }
+    if (strcmp(state, "unreachable") == 0 || strcmp(state, "error") == 0) {
+        return COL_ERR;
+    }
+    if (strcmp(state, "paused") == 0 || strcmp(state, "offline") == 0) {
+        return COL_MUTED;
+    }
+    return COL_CYAN;
+}
+
+} // namespace
+
+void Jot::showBotView(void)
+{
+    if (_root == nullptr) {
+        return;
+    }
+    if (_snap != nullptr && !_snap->has_token) {
+        showKeyboard(KbMode::Token, "Enter Jot API Token", "", false);
+        return;
+    }
+    if (_bot_overlay != nullptr) {
+        lv_obj_move_foreground(_bot_overlay);
+        if (_notice_banner != nullptr && !lv_obj_has_flag(_notice_banner, LV_OBJ_FLAG_HIDDEN)) {
+            lv_obj_move_foreground(_notice_banner);
+        }
+        return;
+    }
+
+    if (_bot_snap == nullptr) {
+        _bot_snap = static_cast<jot_bot_snapshot_t *>(
+            heap_caps_calloc(1, sizeof(jot_bot_snapshot_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (_bot_snap == nullptr) {
+            _bot_snap = static_cast<jot_bot_snapshot_t *>(calloc(1, sizeof(jot_bot_snapshot_t)));
+        }
+    }
+    if (_bot_msgs == nullptr) {
+        _bot_msgs = static_cast<jot_bot_message_t *>(
+            heap_caps_calloc(JOT_BOT_MAX_MSGS, sizeof(jot_bot_message_t),
+                             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (_bot_msgs == nullptr) {
+            _bot_msgs = static_cast<jot_bot_message_t *>(
+                calloc(JOT_BOT_MAX_MSGS, sizeof(jot_bot_message_t)));
+        }
+    }
+    if (_bot_snap == nullptr || _bot_msgs == nullptr) {
+        ESP_LOGE(TAG, "Failed to allocate Bot Chat buffers");
+        return;
+    }
+
+    _bot_msg_count = 0;
+    _bot_rendered_once = false;
+    _bot_last_poll_tick = lv_tick_get();
+    memset(_bot_wave_history, 0, sizeof(_bot_wave_history));
+
+    _bot_overlay = lv_obj_create(_root);
+    lv_obj_remove_style_all(_bot_overlay);
+    lv_obj_set_size(_bot_overlay, 480, 480);
+    lv_obj_set_style_bg_color(_bot_overlay, lv_color_hex(COL_BG), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(_bot_overlay, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_add_flag(_bot_overlay, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_clear_flag(_bot_overlay, LV_OBJ_FLAG_SCROLLABLE);
+
+    /* Top Header (0..56) */
+    lv_obj_t *hdr = lv_obj_create(_bot_overlay);
+    lv_obj_remove_style_all(hdr);
+    lv_obj_set_size(hdr, 480, 56);
+    lv_obj_set_pos(hdr, 0, 0);
+    lv_obj_set_style_bg_color(hdr, lv_color_hex(0x0C1119), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(hdr, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_border_side(hdr, LV_BORDER_SIDE_BOTTOM, LV_PART_MAIN);
+    lv_obj_set_style_border_width(hdr, 1, LV_PART_MAIN);
+    lv_obj_set_style_border_color(hdr, lv_color_hex(0x1D2635), LV_PART_MAIN);
+    lv_obj_clear_flag(hdr, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *back_btn = make_btn(
+        hdr, 84, 40, COL_BTN, COL_BORDER, LV_SYMBOL_LEFT " Back",
+        COL_TEXT, &lv_font_montserrat_16, bot_back_cb, this);
+    lv_obj_set_pos(back_btn, 10, 8);
+    lv_obj_set_ext_click_area(back_btn, 4);
+
+    _bot_status_dot = lv_obj_create(hdr);
+    lv_obj_remove_style_all(_bot_status_dot);
+    lv_obj_set_size(_bot_status_dot, 9, 9);
+    lv_obj_set_pos(_bot_status_dot, 106, 15);
+    lv_obj_set_style_radius(_bot_status_dot, LV_RADIUS_CIRCLE, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(_bot_status_dot, lv_color_hex(COL_DIM), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(_bot_status_dot, LV_OPA_COVER, LV_PART_MAIN);
+
+    _bot_title_label = lv_label_create(hdr);
+    lv_label_set_text(_bot_title_label, "BBot");
+    lv_obj_set_style_text_font(_bot_title_label, &lv_font_montserrat_18, LV_PART_MAIN);
+    lv_obj_set_style_text_color(_bot_title_label, lv_color_hex(COL_TEXT), LV_PART_MAIN);
+    lv_obj_set_pos(_bot_title_label, 122, 8);
+
+    _bot_state_pill = lv_obj_create(hdr);
+    lv_obj_remove_style_all(_bot_state_pill);
+    lv_obj_set_height(_bot_state_pill, 20);
+    lv_obj_set_width(_bot_state_pill, LV_SIZE_CONTENT);
+    lv_obj_set_pos(_bot_state_pill, 178, 9);
+    lv_obj_set_style_radius(_bot_state_pill, 10, LV_PART_MAIN);
+    lv_obj_set_style_pad_hor(_bot_state_pill, 8, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(_bot_state_pill, lv_color_hex(0x1D2635), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(_bot_state_pill, LV_OPA_COVER, LV_PART_MAIN);
+    _bot_state_pill_label = lv_label_create(_bot_state_pill);
+    lv_label_set_text(_bot_state_pill_label, "connecting");
+    lv_obj_set_style_text_font(_bot_state_pill_label, &lv_font_montserrat_12, LV_PART_MAIN);
+    lv_obj_set_style_text_color(_bot_state_pill_label, lv_color_hex(COL_MUTED), LV_PART_MAIN);
+    lv_obj_center(_bot_state_pill_label);
+
+    _bot_line_label = lv_label_create(hdr);
+    lv_label_set_text(_bot_line_label, "Connecting to BBot...");
+    lv_obj_set_width(_bot_line_label, 314);
+    lv_label_set_long_mode(_bot_line_label, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_set_style_text_font(_bot_line_label, &lv_font_montserrat_12, LV_PART_MAIN);
+    lv_obj_set_style_text_color(_bot_line_label, lv_color_hex(COL_MUTED), LV_PART_MAIN);
+    lv_obj_set_pos(_bot_line_label, 106, 33);
+
+    _bot_refresh_btn = make_btn(
+        hdr, 40, 40, COL_CARD_ALT, COL_BORDER, LV_SYMBOL_REFRESH,
+        COL_CYAN, &lv_font_montserrat_16, bot_refresh_cb, this);
+    lv_obj_set_pos(_bot_refresh_btn, 430, 8);
+    lv_obj_set_ext_click_area(_bot_refresh_btn, 4);
+
+    /* Scrollable chat list (56..374, height=318) */
+    _bot_list = lv_obj_create(_bot_overlay);
+    lv_obj_remove_style_all(_bot_list);
+    lv_obj_set_size(_bot_list, 480, 318);
+    lv_obj_set_pos(_bot_list, 0, 56);
+    lv_obj_set_style_pad_all(_bot_list, 10, LV_PART_MAIN);
+    lv_obj_set_style_pad_row(_bot_list, 10, LV_PART_MAIN);
+    lv_obj_set_flex_flow(_bot_list, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_scroll_dir(_bot_list, LV_DIR_VER);
+
+    /* Bottom voice-first composer container (adjusted dynamically for Review) */
+    _bot_composer = lv_obj_create(_bot_overlay);
+    lv_obj_remove_style_all(_bot_composer);
+    lv_obj_set_size(_bot_composer, 480, 84);
+    lv_obj_set_pos(_bot_composer, 0, 374);
+    lv_obj_set_style_bg_color(_bot_composer, lv_color_hex(0x0C1119), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(_bot_composer, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_border_side(_bot_composer, LV_BORDER_SIDE_TOP, LV_PART_MAIN);
+    lv_obj_set_style_border_width(_bot_composer, 1, LV_PART_MAIN);
+    lv_obj_set_style_border_color(_bot_composer, lv_color_hex(0x1D2635), LV_PART_MAIN);
+    lv_obj_clear_flag(_bot_composer, LV_OBJ_FLAG_SCROLLABLE);
+
+    jot_backend_bot_open();
+    jot_backend_bot_get_snapshot(_bot_snap);
+    updateBotHeader(*_bot_snap);
+    rebuildBotMessages(*_bot_snap);
+    rebuildBotComposer(*_bot_snap);
+    _bot_rendered_state_rev = _bot_snap->state_rev;
+    _bot_rendered_msgs_rev = _bot_snap->msgs_rev;
+    _bot_rendered_composer_rev = _bot_snap->composer_rev;
+    _bot_rendered_once = true;
+
+    if (_notice_banner != nullptr && !lv_obj_has_flag(_notice_banner, LV_OBJ_FLAG_HIDDEN)) {
+        lv_obj_move_foreground(_notice_banner);
+    }
+}
+
+void Jot::hideBotView(void)
+{
+    if (_bot_overlay != nullptr) {
+        lv_obj_t *old = _bot_overlay;
+        _bot_overlay = nullptr;
+        _bot_status_dot = nullptr;
+        _bot_title_label = nullptr;
+        _bot_state_pill = nullptr;
+        _bot_state_pill_label = nullptr;
+        _bot_line_label = nullptr;
+        _bot_refresh_btn = nullptr;
+        _bot_list = nullptr;
+        _bot_composer = nullptr;
+        _bot_timer_label = nullptr;
+        _bot_stage_label = nullptr;
+        _bot_progress_bar = nullptr;
+        for (size_t i = 0; i < BOT_WAVE_BAR_COUNT; ++i) {
+            _bot_wave_bars[i] = nullptr;
+        }
+        lv_obj_add_flag(old, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_delete_async(old);
+    }
+    free(_bot_msgs);
+    _bot_msgs = nullptr;
+    free(_bot_snap);
+    _bot_snap = nullptr;
+    _bot_msg_count = 0;
+    _bot_rendered_once = false;
+    jot_backend_bot_close();
+}
+
+void Jot::updateBotHeader(const jot_bot_snapshot_t &bsnap)
+{
+    if (_bot_overlay == nullptr) {
+        return;
+    }
+    const char *name = (bsnap.has_state && bsnap.state.bot_display_name[0])
+                           ? bsnap.state.bot_display_name
+                           : "BBot";
+    if (_bot_title_label != nullptr) {
+        lv_label_set_text(_bot_title_label, name);
+    }
+    const char *st = (bsnap.has_state && bsnap.state.state[0]) ? bsnap.state.state : "";
+    const uint32_t col = st[0] ? bot_state_color(st) : COL_DIM;
+    if (_bot_status_dot != nullptr) {
+        lv_obj_set_style_bg_color(_bot_status_dot, lv_color_hex(col), LV_PART_MAIN);
+    }
+    if (_bot_state_pill != nullptr && _bot_state_pill_label != nullptr && _bot_title_label != nullptr) {
+        lv_obj_update_layout(_bot_title_label);
+        const int pill_x = 122 + lv_obj_get_width(_bot_title_label) + 8;
+        lv_obj_set_pos(_bot_state_pill, pill_x > 290 ? 290 : pill_x, 9);
+        if (!bsnap.has_state) {
+            lv_label_set_text(_bot_state_pill_label, "loading");
+            lv_obj_set_style_text_color(_bot_state_pill_label, lv_color_hex(COL_MUTED), LV_PART_MAIN);
+        } else if (!bsnap.state.enabled) {
+            lv_label_set_text(_bot_state_pill_label, "disabled");
+            lv_obj_set_style_text_color(_bot_state_pill_label, lv_color_hex(COL_ERR), LV_PART_MAIN);
+        } else {
+            lv_label_set_text(_bot_state_pill_label, st[0] ? st : "idle");
+            lv_obj_set_style_text_color(_bot_state_pill_label, lv_color_hex(col), LV_PART_MAIN);
+        }
+    }
+    if (_bot_line_label != nullptr) {
+        if (!bsnap.has_state) {
+            lv_label_set_text(_bot_line_label, "Connecting to BBot...");
+            lv_obj_set_style_text_color(_bot_line_label, lv_color_hex(COL_MUTED), LV_PART_MAIN);
+        } else if (!bsnap.state.enabled) {
+            lv_label_set_text(_bot_line_label, "Bot chat disabled on server");
+            lv_obj_set_style_text_color(_bot_line_label, lv_color_hex(COL_ERR), LV_PART_MAIN);
+        } else if (bsnap.state.line[0]) {
+            lv_label_set_text(_bot_line_label, bsnap.state.line);
+            const bool active_line = (strcmp(st, "working") == 0 || strcmp(st, "asks") == 0);
+            lv_obj_set_style_text_color(
+                _bot_line_label, lv_color_hex(active_line ? COL_AMBER : COL_MUTED), LV_PART_MAIN);
+        } else if (bsnap.state.open_turns > 0) {
+            lv_label_set_text(_bot_line_label, "Working...");
+            lv_obj_set_style_text_color(_bot_line_label, lv_color_hex(COL_AMBER), LV_PART_MAIN);
+        } else {
+            lv_label_set_text(_bot_line_label, "Ready");
+            lv_obj_set_style_text_color(_bot_line_label, lv_color_hex(COL_MUTED), LV_PART_MAIN);
+        }
+    }
+}
+
+void Jot::rebuildBotMessages(const jot_bot_snapshot_t &bsnap)
+{
+    if (_bot_list == nullptr || _bot_msgs == nullptr) {
+        return;
+    }
+
+    char prev_first_id[JOT_ID_MAX] = {};
+    if (bsnap.last_load_was_older && _bot_msg_count > 0) {
+        strlcpy(prev_first_id, _bot_msgs[0].id, sizeof(prev_first_id));
+    }
+
+    _bot_msg_count = jot_backend_bot_get_messages(_bot_msgs, JOT_BOT_MAX_MSGS);
+    lv_obj_clean(_bot_list);
+
+    if (bsnap.has_more) {
+        lv_obj_t *top_row = lv_obj_create(_bot_list);
+        lv_obj_remove_style_all(top_row);
+        lv_obj_set_size(top_row, 460, 40);
+        lv_obj_clear_flag(top_row, LV_OBJ_FLAG_SCROLLABLE);
+
+        lv_obj_t *older_btn = make_btn(
+            top_row, 180, 36, COL_CARD_ALT, COL_BORDER,
+            bsnap.loading_older ? "Loading..." : "Load older",
+            COL_CYAN, &lv_font_montserrat_14, bot_load_older_cb, this);
+        lv_obj_center(older_btn);
+        if (bsnap.loading_older || bsnap.loading_initial) {
+            lv_obj_add_state(older_btn, LV_STATE_DISABLED);
+        }
+    }
+
+    if (bsnap.chat_error_msg[0] && _bot_msg_count == 0) {
+        lv_obj_t *card = lv_obj_create(_bot_list);
+        lv_obj_remove_style_all(card);
+        lv_obj_set_width(card, 456);
+        lv_obj_set_height(card, LV_SIZE_CONTENT);
+        lv_obj_set_style_radius(card, 14, LV_PART_MAIN);
+        lv_obj_set_style_bg_color(card, lv_color_hex(COL_CARD), LV_PART_MAIN);
+        lv_obj_set_style_bg_opa(card, LV_OPA_COVER, LV_PART_MAIN);
+        lv_obj_set_style_border_width(card, 1, LV_PART_MAIN);
+        lv_obj_set_style_border_color(card, lv_color_hex(0x4E2830), LV_PART_MAIN);
+        lv_obj_set_style_pad_all(card, 18, LV_PART_MAIN);
+        lv_obj_set_flex_flow(card, LV_FLEX_FLOW_COLUMN);
+        lv_obj_set_flex_align(card, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_set_style_pad_row(card, 12, LV_PART_MAIN);
+
+        lv_obj_t *msg = lv_label_create(card);
+        lv_label_set_text(msg, bsnap.chat_error_msg);
+        lv_obj_set_width(msg, 400);
+        lv_obj_set_style_text_align(msg, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
+        lv_obj_set_style_text_font(msg, &lv_font_montserrat_16, LV_PART_MAIN);
+        lv_obj_set_style_text_color(msg, lv_color_hex(COL_ERR), LV_PART_MAIN);
+
+        lv_obj_t *retry = make_btn(
+            card, 160, 42, COL_CYAN, 0, "Retry",
+            0x06101B, &lv_font_montserrat_16, bot_refresh_cb, this);
+        (void)retry;
+        return;
+    }
+
+    if (_bot_msg_count == 0) {
+        lv_obj_t *empty = lv_obj_create(_bot_list);
+        lv_obj_remove_style_all(empty);
+        lv_obj_set_width(empty, 456);
+        lv_obj_set_height(empty, 180);
+        lv_obj_set_style_radius(empty, 16, LV_PART_MAIN);
+        lv_obj_set_style_bg_color(empty, lv_color_hex(COL_CARD), LV_PART_MAIN);
+        lv_obj_set_style_bg_opa(empty, LV_OPA_COVER, LV_PART_MAIN);
+        lv_obj_set_style_border_width(empty, 1, LV_PART_MAIN);
+        lv_obj_set_style_border_color(empty, lv_color_hex(COL_BORDER), LV_PART_MAIN);
+        lv_obj_clear_flag(empty, LV_OBJ_FLAG_SCROLLABLE);
+
+        lv_obj_t *lbl = lv_label_create(empty);
+        if (bsnap.loading_initial || !bsnap.loaded_once) {
+            lv_label_set_text(lbl, "Loading chat...");
+        } else {
+            lv_label_set_text(lbl, "No messages yet.\nTap Talk below to speak to BBot.");
+        }
+        lv_obj_set_style_text_align(lbl, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
+        lv_obj_set_style_text_font(lbl, &lv_font_montserrat_16, LV_PART_MAIN);
+        lv_obj_set_style_text_color(lbl, lv_color_hex(COL_MUTED), LV_PART_MAIN);
+        lv_obj_center(lbl);
+        return;
+    }
+
+    lv_obj_t *anchor_obj = nullptr;
+    const bool sending_busy = (bsnap.composer == JOT_BOT_UI_SENDING);
+
+    for (size_t i = 0; i < _bot_msg_count; ++i) {
+        const jot_bot_message_t &m = _bot_msgs[i];
+        const bool is_question = (strcmp(m.kind, "question") == 0);
+        const bool unanswered_q = (is_question && !m.answered);
+
+        lv_obj_t *row = lv_obj_create(_bot_list);
+        lv_obj_remove_style_all(row);
+        lv_obj_set_width(row, 460);
+        lv_obj_set_height(row, LV_SIZE_CONTENT);
+        lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+        lv_obj_set_flex_align(
+            row,
+            m.mine ? LV_FLEX_ALIGN_END : LV_FLEX_ALIGN_START,
+            LV_FLEX_ALIGN_START,
+            LV_FLEX_ALIGN_START);
+        lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+
+        if (prev_first_id[0] && strcmp(m.id, prev_first_id) == 0) {
+            anchor_obj = row;
+        }
+
+        const uint32_t bg = m.mine ? 0x133852 : COL_CARD;
+        const uint32_t border = m.mine ? 0x24628C : (unanswered_q ? COL_AMBER : COL_BORDER);
+        const int max_w = m.mine ? 356 : 396;
+
+        lv_obj_t *bubble = lv_obj_create(row);
+        lv_obj_remove_style_all(bubble);
+        lv_obj_set_width(bubble, max_w);
+        lv_obj_set_height(bubble, LV_SIZE_CONTENT);
+        lv_obj_set_style_radius(bubble, 14, LV_PART_MAIN);
+        lv_obj_set_style_bg_color(bubble, lv_color_hex(bg), LV_PART_MAIN);
+        lv_obj_set_style_bg_opa(bubble, LV_OPA_COVER, LV_PART_MAIN);
+        lv_obj_set_style_border_width(bubble, unanswered_q ? 2 : 1, LV_PART_MAIN);
+        lv_obj_set_style_border_color(bubble, lv_color_hex(border), LV_PART_MAIN);
+        lv_obj_set_style_pad_hor(bubble, 12, LV_PART_MAIN);
+        lv_obj_set_style_pad_ver(bubble, 10, LV_PART_MAIN);
+        lv_obj_set_flex_flow(bubble, LV_FLEX_FLOW_COLUMN);
+        lv_obj_set_style_pad_row(bubble, 6, LV_PART_MAIN);
+        lv_obj_clear_flag(bubble, LV_OBJ_FLAG_SCROLLABLE);
+
+        if (is_question) {
+            lv_obj_t *qtag = lv_label_create(bubble);
+            lv_label_set_text(qtag, m.answered ? "QUESTION (answered)" : "QUESTION");
+            lv_obj_set_style_text_font(qtag, &lv_font_montserrat_12, LV_PART_MAIN);
+            lv_obj_set_style_text_color(
+                qtag, lv_color_hex(m.answered ? COL_MUTED : COL_AMBER), LV_PART_MAIN);
+        }
+
+        lv_obj_t *body = lv_label_create(bubble);
+        lv_label_set_text(body, m.body[0] ? m.body : "(empty)");
+        lv_obj_set_width(body, max_w - 26);
+        lv_label_set_long_mode(body, LV_LABEL_LONG_MODE_WRAP);
+        lv_obj_set_style_text_font(body, text_font_20(), LV_PART_MAIN);
+        lv_obj_set_style_text_color(body, lv_color_hex(COL_TEXT), LV_PART_MAIN);
+        lv_obj_set_style_text_line_space(body, 3, LV_PART_MAIN);
+
+        if (unanswered_q && m.option_count > 0) {
+            lv_obj_t *opts_box = lv_obj_create(bubble);
+            lv_obj_remove_style_all(opts_box);
+            lv_obj_set_width(opts_box, max_w - 24);
+            lv_obj_set_height(opts_box, LV_SIZE_CONTENT);
+            lv_obj_set_flex_flow(opts_box, LV_FLEX_FLOW_COLUMN);
+            lv_obj_set_style_pad_row(opts_box, 6, LV_PART_MAIN);
+            lv_obj_set_style_pad_top(opts_box, 4, LV_PART_MAIN);
+            lv_obj_clear_flag(opts_box, LV_OBJ_FLAG_SCROLLABLE);
+
+            for (uint8_t oi = 0; oi < m.option_count; ++oi) {
+                const uintptr_t packed = (static_cast<uintptr_t>(i) << 8) | static_cast<uintptr_t>(oi);
+                lv_obj_t *obtn = lv_button_create(opts_box);
+                lv_obj_set_width(obtn, max_w - 26);
+                lv_obj_set_height(obtn, LV_SIZE_CONTENT);
+                lv_obj_set_style_min_height(obtn, 40, LV_PART_MAIN);
+                lv_obj_set_style_radius(obtn, 10, LV_PART_MAIN);
+                lv_obj_set_style_bg_color(obtn, lv_color_hex(0x16324A), LV_PART_MAIN);
+                lv_obj_set_style_bg_opa(obtn, LV_OPA_COVER, LV_PART_MAIN);
+                lv_obj_set_style_border_width(obtn, 1, LV_PART_MAIN);
+                lv_obj_set_style_border_color(obtn, lv_color_hex(COL_CYAN), LV_PART_MAIN);
+                lv_obj_set_style_shadow_width(obtn, 0, LV_PART_MAIN);
+                lv_obj_set_style_pad_hor(obtn, 12, LV_PART_MAIN);
+                lv_obj_set_style_pad_ver(obtn, 8, LV_PART_MAIN);
+                lv_obj_add_event_cb(obtn, bot_option_cb, LV_EVENT_CLICKED,
+                                    reinterpret_cast<void *>(packed));
+                if (sending_busy) {
+                    lv_obj_add_state(obtn, LV_STATE_DISABLED);
+                }
+
+                lv_obj_t *olbl = lv_label_create(obtn);
+                lv_label_set_text(olbl, m.options[oi]);
+                lv_obj_set_width(olbl, max_w - 52);
+                lv_label_set_long_mode(olbl, LV_LABEL_LONG_MODE_WRAP);
+                lv_obj_set_style_text_font(olbl, &lv_font_montserrat_16, LV_PART_MAIN);
+                lv_obj_set_style_text_color(olbl, lv_color_hex(COL_CYAN), LV_PART_MAIN);
+            }
+        }
+
+        if (unanswered_q) {
+            lv_obj_t *rbtn = make_btn(
+                bubble, 132, 34, COL_CARD_ALT, COL_BORDER,
+                LV_SYMBOL_AUDIO " Voice reply",
+                COL_TEXT, &lv_font_montserrat_12, bot_reply_voice_cb,
+                reinterpret_cast<void *>(static_cast<uintptr_t>(i)));
+            (void)rbtn;
+        }
+
+        char tm[16];
+        format_bot_time_short(m.at, tm, sizeof(tm));
+        if (tm[0]) {
+            lv_obj_t *tl = lv_label_create(bubble);
+            lv_label_set_text(tl, tm);
+            lv_obj_set_style_text_font(tl, &lv_font_montserrat_10, LV_PART_MAIN);
+            lv_obj_set_style_text_color(tl, lv_color_hex(m.mine ? 0x8DC0DF : COL_DIM), LV_PART_MAIN);
+        }
+    }
+
+    if (bsnap.has_state && bsnap.state.open_turns > 0) {
+        lv_obj_t *typing_row = lv_obj_create(_bot_list);
+        lv_obj_remove_style_all(typing_row);
+        lv_obj_set_width(typing_row, 460);
+        lv_obj_set_height(typing_row, 32);
+        lv_obj_clear_flag(typing_row, LV_OBJ_FLAG_SCROLLABLE);
+
+        lv_obj_t *pill = lv_obj_create(typing_row);
+        lv_obj_remove_style_all(pill);
+        lv_obj_set_height(pill, 28);
+        lv_obj_set_width(pill, LV_SIZE_CONTENT);
+        lv_obj_set_style_radius(pill, 14, LV_PART_MAIN);
+        lv_obj_set_style_bg_color(pill, lv_color_hex(0x2A2315), LV_PART_MAIN);
+        lv_obj_set_style_bg_opa(pill, LV_OPA_COVER, LV_PART_MAIN);
+        lv_obj_set_style_pad_hor(pill, 12, LV_PART_MAIN);
+        lv_obj_t *tl = lv_label_create(pill);
+        lv_label_set_text(tl, bsnap.state.line[0] ? bsnap.state.line : "BBot is thinking...");
+        lv_obj_set_style_text_font(tl, &lv_font_montserrat_12, LV_PART_MAIN);
+        lv_obj_set_style_text_color(tl, lv_color_hex(COL_AMBER), LV_PART_MAIN);
+        lv_obj_center(tl);
+    }
+
+    lv_obj_update_layout(_bot_list);
+    if (bsnap.last_load_was_older && anchor_obj != nullptr) {
+        lv_obj_scroll_to_view(anchor_obj, LV_ANIM_OFF);
+    } else if (!bsnap.last_load_was_older) {
+        lv_obj_scroll_to_y(_bot_list, LV_COORD_MAX, LV_ANIM_OFF);
+    }
+}
+
+void Jot::rebuildBotComposer(const jot_bot_snapshot_t &bsnap)
+{
+    if (_bot_composer == nullptr || _bot_list == nullptr) {
+        return;
+    }
+    _bot_timer_label = nullptr;
+    _bot_stage_label = nullptr;
+    _bot_progress_bar = nullptr;
+    for (size_t i = 0; i < BOT_WAVE_BAR_COUNT; ++i) {
+        _bot_wave_bars[i] = nullptr;
+    }
+    lv_obj_clean(_bot_composer);
+
+    const bool expanded = (bsnap.composer == JOT_BOT_UI_REVIEW ||
+                           bsnap.composer == JOT_BOT_UI_ERROR_TRANSCRIBE ||
+                           bsnap.composer == JOT_BOT_UI_ERROR_SEND);
+    const int comp_h = expanded ? 228 : 84;
+    const int comp_y = 458 - comp_h;
+    lv_obj_set_size(_bot_composer, 480, comp_h);
+    lv_obj_set_pos(_bot_composer, 0, comp_y);
+    lv_obj_set_size(_bot_list, 480, comp_y - 56);
+
+    switch (bsnap.composer) {
+    case JOT_BOT_UI_IDLE: {
+        lv_obj_t *talk_btn = make_btn(
+            _bot_composer, 336, 56, 0x164E70, COL_CYAN,
+            LV_SYMBOL_AUDIO "   Tap to speak",
+            COL_TEXT, &lv_font_montserrat_20, bot_rec_start_cb, this);
+        lv_obj_set_pos(talk_btn, 16, 14);
+        lv_obj_set_style_radius(talk_btn, 28, LV_PART_MAIN);
+
+        lv_obj_t *type_btn = make_btn(
+            _bot_composer, 100, 56, COL_BTN, COL_BORDER,
+            LV_SYMBOL_EDIT " Type",
+            COL_MUTED, &lv_font_montserrat_16, bot_edit_draft_cb, this);
+        lv_obj_set_pos(type_btn, 364, 14);
+        lv_obj_set_style_radius(type_btn, 20, LV_PART_MAIN);
+        break;
+    }
+    case JOT_BOT_UI_RECORDING: {
+        memset(_bot_wave_history, 0, sizeof(_bot_wave_history));
+        lv_obj_t *cancel_btn = make_btn(
+            _bot_composer, 90, 52, COL_BTN, COL_BORDER, "Cancel",
+            COL_TEXT, &lv_font_montserrat_16, bot_rec_cancel_cb, this);
+        lv_obj_set_pos(cancel_btn, 12, 16);
+
+        _bot_timer_label = lv_label_create(_bot_composer);
+        lv_label_set_text(_bot_timer_label, "00:00.0");
+        lv_obj_set_style_text_font(_bot_timer_label, &lv_font_montserrat_20, LV_PART_MAIN);
+        lv_obj_set_style_text_color(_bot_timer_label, lv_color_hex(COL_RED), LV_PART_MAIN);
+        lv_obj_set_pos(_bot_timer_label, 120, 12);
+
+        lv_obj_t *wave = lv_obj_create(_bot_composer);
+        lv_obj_remove_style_all(wave);
+        lv_obj_set_size(wave, 206, 34);
+        lv_obj_set_pos(wave, 114, 38);
+        lv_obj_set_flex_flow(wave, LV_FLEX_FLOW_ROW);
+        lv_obj_set_flex_align(wave, LV_FLEX_ALIGN_SPACE_EVENLY, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_clear_flag(wave, LV_OBJ_FLAG_SCROLLABLE);
+        for (size_t i = 0; i < BOT_WAVE_BAR_COUNT; ++i) {
+            lv_obj_t *bar = lv_obj_create(wave);
+            lv_obj_remove_style_all(bar);
+            lv_obj_set_size(bar, 8, 6);
+            lv_obj_set_style_radius(bar, 4, LV_PART_MAIN);
+            lv_obj_set_style_bg_color(bar, lv_color_hex(COL_CYAN), LV_PART_MAIN);
+            lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, LV_PART_MAIN);
+            _bot_wave_bars[i] = bar;
+        }
+
+        lv_obj_t *stop_btn = make_btn(
+            _bot_composer, 134, 52, COL_RED, 0, LV_SYMBOL_STOP " Done",
+            COL_TEXT, &lv_font_montserrat_18, bot_rec_stop_cb, this);
+        lv_obj_set_pos(stop_btn, 334, 16);
+        break;
+    }
+    case JOT_BOT_UI_TRANSCRIBING:
+    case JOT_BOT_UI_SENDING: {
+        const bool is_tx = (bsnap.composer == JOT_BOT_UI_TRANSCRIBING);
+        lv_obj_t *spin = lv_spinner_create(_bot_composer);
+        lv_obj_set_size(spin, 40, 40);
+        lv_obj_set_pos(spin, 18, 22);
+        lv_obj_set_style_arc_width(spin, 4, LV_PART_MAIN);
+        lv_obj_set_style_arc_width(spin, 4, LV_PART_INDICATOR);
+        lv_obj_set_style_arc_color(spin, lv_color_hex(0x263144), LV_PART_MAIN);
+        lv_obj_set_style_arc_color(spin, lv_color_hex(COL_CYAN), LV_PART_INDICATOR);
+
+        _bot_stage_label = lv_label_create(_bot_composer);
+        lv_label_set_text(_bot_stage_label, is_tx ? "Transcribing..." : "Sending to BBot...");
+        lv_obj_set_width(_bot_stage_label, 286);
+        lv_label_set_long_mode(_bot_stage_label, LV_LABEL_LONG_MODE_DOTS);
+        lv_obj_set_style_text_font(_bot_stage_label, &lv_font_montserrat_18, LV_PART_MAIN);
+        lv_obj_set_style_text_color(_bot_stage_label, lv_color_hex(COL_TEXT), LV_PART_MAIN);
+        lv_obj_set_pos(_bot_stage_label, 70, is_tx ? 18 : 30);
+
+        if (is_tx) {
+            _bot_progress_bar = lv_bar_create(_bot_composer);
+            lv_obj_set_size(_bot_progress_bar, 270, 6);
+            lv_obj_set_pos(_bot_progress_bar, 70, 48);
+            lv_bar_set_range(_bot_progress_bar, 0, 100);
+            lv_bar_set_value(_bot_progress_bar, bsnap.progress_pct, LV_ANIM_OFF);
+            lv_obj_set_style_bg_color(_bot_progress_bar, lv_color_hex(0x222D3D), LV_PART_MAIN);
+            lv_obj_set_style_bg_color(_bot_progress_bar, lv_color_hex(COL_CYAN), LV_PART_INDICATOR);
+        }
+
+        lv_obj_t *cancel = make_btn(
+            _bot_composer, 96, 46, COL_BTN, COL_BORDER, "Cancel",
+            COL_TEXT, &lv_font_montserrat_16, bot_cancel_op_cb, this);
+        lv_obj_set_pos(cancel, 368, 19);
+        break;
+    }
+    case JOT_BOT_UI_REVIEW: {
+        lv_obj_t *hdr = lv_label_create(_bot_composer);
+        lv_label_set_text(hdr, bsnap.reply_to_id[0] ? "Replying to question"
+                                                     : (bsnap.draft_spoken ? "Voice message" : "Message"));
+        lv_obj_set_style_text_font(hdr, &lv_font_montserrat_14, LV_PART_MAIN);
+        lv_obj_set_style_text_color(
+            hdr, lv_color_hex(bsnap.reply_to_id[0] ? COL_AMBER : COL_MUTED), LV_PART_MAIN);
+        lv_obj_set_pos(hdr, 16, 12);
+
+        if (bsnap.reply_to_id[0]) {
+            lv_obj_t *clr = make_btn(
+                _bot_composer, 32, 26, COL_CARD_ALT, COL_BORDER, LV_SYMBOL_CLOSE,
+                COL_MUTED, &lv_font_montserrat_12, bot_clear_reply_cb, this);
+            lv_obj_set_pos(clr, 196, 8);
+        }
+
+        lv_obj_t *edit_btn = make_btn(
+            _bot_composer, 76, 30, COL_CARD_ALT, COL_BORDER, "Edit",
+            COL_CYAN, &lv_font_montserrat_14, bot_edit_draft_cb, this);
+        lv_obj_set_pos(edit_btn, 390, 6);
+
+        lv_obj_t *box = lv_obj_create(_bot_composer);
+        lv_obj_remove_style_all(box);
+        lv_obj_set_size(box, 456, 114);
+        lv_obj_set_pos(box, 12, 42);
+        lv_obj_set_style_radius(box, 12, LV_PART_MAIN);
+        lv_obj_set_style_bg_color(box, lv_color_hex(COL_CARD), LV_PART_MAIN);
+        lv_obj_set_style_bg_opa(box, LV_OPA_COVER, LV_PART_MAIN);
+        lv_obj_set_style_border_width(box, 1, LV_PART_MAIN);
+        lv_obj_set_style_border_color(box, lv_color_hex(COL_BORDER), LV_PART_MAIN);
+        lv_obj_set_style_pad_all(box, 12, LV_PART_MAIN);
+        lv_obj_set_scroll_dir(box, LV_DIR_VER);
+
+        lv_obj_t *txt = lv_label_create(box);
+        lv_label_set_text(txt, bsnap.draft_text);
+        lv_obj_set_width(txt, 428);
+        lv_label_set_long_mode(txt, LV_LABEL_LONG_MODE_WRAP);
+        lv_obj_set_style_text_font(txt, text_font_20(), LV_PART_MAIN);
+        lv_obj_set_style_text_color(txt, lv_color_hex(COL_TEXT), LV_PART_MAIN);
+
+        lv_obj_t *cancel = make_btn(
+            _bot_composer, 144, 52, COL_BTN, COL_BORDER, "Cancel",
+            COL_TEXT, &lv_font_montserrat_18, bot_discard_draft_cb, this);
+        lv_obj_set_pos(cancel, 12, 166);
+
+        lv_obj_t *send = make_btn(
+            _bot_composer, 300, 52, COL_CYAN, 0, LV_SYMBOL_OK "  Send",
+            0x06101B, &lv_font_montserrat_20, bot_send_draft_cb, this);
+        lv_obj_set_pos(send, 168, 166);
+        break;
+    }
+    case JOT_BOT_UI_ERROR_TRANSCRIBE:
+    case JOT_BOT_UI_ERROR_SEND: {
+        const bool is_tx = (bsnap.composer == JOT_BOT_UI_ERROR_TRANSCRIBE);
+        lv_obj_t *hdr = lv_label_create(_bot_composer);
+        lv_label_set_text(hdr, is_tx ? "Transcription Failed" : "Could Not Send Message");
+        lv_obj_set_style_text_font(hdr, &lv_font_montserrat_18, LV_PART_MAIN);
+        lv_obj_set_style_text_color(hdr, lv_color_hex(COL_ERR), LV_PART_MAIN);
+        lv_obj_align(hdr, LV_ALIGN_TOP_MID, 0, 22);
+
+        lv_obj_t *msg = lv_label_create(_bot_composer);
+        lv_label_set_text(msg, bsnap.error_msg[0] ? bsnap.error_msg : "Network error");
+        lv_obj_set_width(msg, 432);
+        lv_obj_set_style_text_align(msg, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
+        lv_obj_set_style_text_font(msg, &lv_font_montserrat_16, LV_PART_MAIN);
+        lv_obj_set_style_text_color(msg, lv_color_hex(COL_TEXT), LV_PART_MAIN);
+        lv_obj_align(msg, LV_ALIGN_TOP_MID, 0, 58);
+
+        lv_obj_t *retry = make_btn(
+            _bot_composer, 456, 50, COL_CYAN, 0,
+            is_tx ? LV_SYMBOL_REFRESH "  Retry Upload" : LV_SYMBOL_REFRESH "  Retry Send",
+            0x06101B, &lv_font_montserrat_18,
+            is_tx ? bot_retry_trans_cb : bot_send_draft_cb, this);
+        lv_obj_set_pos(retry, 12, 108);
+
+        lv_obj_t *alt = make_btn(
+            _bot_composer, 456, 48, COL_BTN, COL_BORDER,
+            is_tx ? "Cancel" : "Back to Text",
+            COL_TEXT, &lv_font_montserrat_16,
+            is_tx ? bot_discard_draft_cb : bot_back_review_cb, this);
+        lv_obj_set_pos(alt, 12, 168);
+        break;
+    }
+    }
+
+    if (_bot_refresh_btn != nullptr) {
+        const bool disable = (bsnap.composer == JOT_BOT_UI_RECORDING ||
+                              bsnap.composer == JOT_BOT_UI_TRANSCRIBING ||
+                              bsnap.composer == JOT_BOT_UI_SENDING);
+        if (disable) {
+            lv_obj_add_state(_bot_refresh_btn, LV_STATE_DISABLED);
+        } else {
+            lv_obj_clear_state(_bot_refresh_btn, LV_STATE_DISABLED);
+        }
+    }
+}
+
+void Jot::updateBotLiveWidgets(const jot_bot_snapshot_t &bsnap)
+{
+    const uint32_t now = lv_tick_get();
+    if (bsnap.composer == JOT_BOT_UI_RECORDING) {
+        if (_bot_timer_label != nullptr) {
+            char buf[24];
+            format_elapsed(bsnap.elapsed_ms, buf, sizeof(buf));
+            lv_label_set_text(_bot_timer_label, buf);
+        }
+        if (now - _bot_last_wave_tick >= 50) {
+            _bot_last_wave_tick = now;
+            memmove(_bot_wave_history, _bot_wave_history + 1, BOT_WAVE_BAR_COUNT - 1);
+            _bot_wave_history[BOT_WAVE_BAR_COUNT - 1] = bsnap.audio_level;
+            for (size_t i = 0; i < BOT_WAVE_BAR_COUNT; ++i) {
+                if (_bot_wave_bars[i] != nullptr) {
+                    const int h = 5 + (static_cast<int>(_bot_wave_history[i]) * 26) / 100;
+                    lv_obj_set_height(_bot_wave_bars[i], h);
+                }
+            }
+        }
+    } else if (bsnap.composer == JOT_BOT_UI_TRANSCRIBING) {
+        if (_bot_stage_label != nullptr) {
+            char buf[64];
+            switch (bsnap.progress_stage) {
+            case JOT_PROGRESS_CONNECTING:
+                strlcpy(buf, "Connecting to Tailnet...", sizeof(buf));
+                break;
+            case JOT_PROGRESS_UPLOADING:
+                snprintf(buf, sizeof(buf), "Uploading (%u%%)...",
+                         static_cast<unsigned>(bsnap.progress_pct));
+                break;
+            case JOT_PROGRESS_TRANSCRIBING:
+            default:
+                strlcpy(buf, "Transcribing...", sizeof(buf));
+                break;
+            }
+            lv_label_set_text(_bot_stage_label, buf);
+        }
+        if (_bot_progress_bar != nullptr) {
+            lv_bar_set_value(
+                _bot_progress_bar,
+                bsnap.progress_stage == JOT_PROGRESS_TRANSCRIBING ? 100 : bsnap.progress_pct,
+                LV_ANIM_OFF);
+        }
+    }
+}
+
+void Jot::bot_btn_cb(lv_event_t *e)
+{
+    auto *self = static_cast<Jot *>(lv_event_get_user_data(e));
+    if (self == nullptr) {
+        return;
+    }
+    if (self->_snap && self->_snap->state == JOT_STATE_RECORDING) {
+        return;
+    }
+    self->showBotView();
+}
+
+void Jot::bot_back_cb(lv_event_t *e)
+{
+    auto *self = static_cast<Jot *>(lv_event_get_user_data(e));
+    if (self != nullptr) {
+        self->hideBotView();
+    }
+}
+
+void Jot::bot_refresh_cb(lv_event_t *e)
+{
+    auto *self = static_cast<Jot *>(lv_event_get_user_data(e));
+    if (self != nullptr) {
+        self->_bot_last_poll_tick = lv_tick_get();
+    }
+    jot_backend_bot_fetch_latest();
+    jot_backend_bot_poll_state();
+}
+
+void Jot::bot_load_older_cb(lv_event_t *e)
+{
+    (void)e;
+    jot_backend_bot_load_older();
+}
+
+void Jot::bot_option_cb(lv_event_t *e)
+{
+    auto *self = Jot::_instance;
+    if (self == nullptr || self->_bot_msgs == nullptr) {
+        return;
+    }
+    const uintptr_t packed = reinterpret_cast<uintptr_t>(lv_event_get_user_data(e));
+    const size_t mi = static_cast<size_t>(packed >> 8);
+    const size_t oi = static_cast<size_t>(packed & 0xFFu);
+    if (mi >= self->_bot_msg_count || oi >= self->_bot_msgs[mi].option_count) {
+        return;
+    }
+    self->_bot_last_poll_tick = lv_tick_get();
+    jot_backend_bot_send_option(self->_bot_msgs[mi].id, self->_bot_msgs[mi].options[oi]);
+}
+
+void Jot::bot_reply_voice_cb(lv_event_t *e)
+{
+    auto *self = Jot::_instance;
+    if (self == nullptr || self->_bot_msgs == nullptr) {
+        return;
+    }
+    const size_t mi = static_cast<size_t>(reinterpret_cast<uintptr_t>(lv_event_get_user_data(e)));
+    if (mi >= self->_bot_msg_count) {
+        return;
+    }
+    jot_backend_bot_set_reply_to(self->_bot_msgs[mi].id);
+    jot_backend_bot_record_start();
+}
+
+void Jot::bot_clear_reply_cb(lv_event_t *e)
+{
+    (void)e;
+    jot_backend_bot_set_reply_to("");
+}
+
+void Jot::bot_rec_start_cb(lv_event_t *e)
+{
+    (void)e;
+    jot_backend_bot_record_start();
+}
+
+void Jot::bot_rec_stop_cb(lv_event_t *e)
+{
+    (void)e;
+    jot_backend_bot_record_stop();
+}
+
+void Jot::bot_rec_cancel_cb(lv_event_t *e)
+{
+    (void)e;
+    jot_backend_bot_record_cancel();
+}
+
+void Jot::bot_cancel_op_cb(lv_event_t *e)
+{
+    (void)e;
+    jot_backend_bot_cancel_op();
+}
+
+void Jot::bot_retry_trans_cb(lv_event_t *e)
+{
+    (void)e;
+    jot_backend_bot_retry_transcribe();
+}
+
+void Jot::bot_send_draft_cb(lv_event_t *e)
+{
+    auto *self = static_cast<Jot *>(lv_event_get_user_data(e));
+    if (self != nullptr) {
+        self->_bot_last_poll_tick = lv_tick_get();
+    }
+    jot_backend_bot_send_draft();
+}
+
+void Jot::bot_discard_draft_cb(lv_event_t *e)
+{
+    (void)e;
+    jot_backend_bot_discard_draft();
+}
+
+void Jot::bot_back_review_cb(lv_event_t *e)
+{
+    (void)e;
+    jot_backend_bot_back_to_review();
+}
+
+void Jot::bot_edit_draft_cb(lv_event_t *e)
+{
+    auto *self = static_cast<Jot *>(lv_event_get_user_data(e));
+    if (self != nullptr && self->_bot_snap != nullptr) {
+        self->showKeyboard(
+            KbMode::BotDraft,
+            self->_bot_snap->draft_text[0] ? "Edit Message" : "Message BBot",
+            self->_bot_snap->draft_text,
+            true);
     }
 }
 

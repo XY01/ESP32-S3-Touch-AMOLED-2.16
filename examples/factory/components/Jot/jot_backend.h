@@ -83,9 +83,60 @@ typedef struct {
     bool history_refresh_pending;
     bool history_keep_pending;
 
+    bool bot_state_valid;
+    int bot_unread;
+    int bot_needs;
+    int bot_open_turns;
+
     char transcript[JOT_TEXT_MAX];
     jot_note_result_t note;
 } jot_snapshot_t;
+
+#define JOT_BOT_MAX_MSGS        60
+
+typedef enum {
+    JOT_BOT_UI_IDLE = 0,
+    JOT_BOT_UI_RECORDING,
+    JOT_BOT_UI_TRANSCRIBING,
+    JOT_BOT_UI_REVIEW,
+    JOT_BOT_UI_SENDING,
+    JOT_BOT_UI_ERROR_TRANSCRIBE,
+    JOT_BOT_UI_ERROR_SEND,
+} jot_bot_ui_state_t;
+
+typedef struct {
+    bool active;
+    bool has_state;
+    jot_bot_state_t state;
+    uint32_t state_rev;
+
+    bool loading_initial;
+    bool loading_older;
+    bool loading_recent;
+    bool has_more;
+    bool loaded_once;
+    bool last_load_was_older;
+    bool last_send_was_option;
+    uint32_t msgs_rev;
+    uint16_t msg_count;
+
+    jot_bot_ui_state_t composer;
+    uint32_t composer_rev;
+    uint32_t elapsed_ms;
+    uint8_t audio_level;
+    uint8_t progress_pct;
+    jot_progress_stage_t progress_stage;
+
+    char draft_text[JOT_TEXT_MAX];
+    bool draft_spoken;
+    char transcription_id[JOT_ID_MAX];
+    char reply_to_id[JOT_ID_MAX];
+    char error_msg[JOT_ERR_MSG_MAX];
+    bool error_is_auth;
+    bool error_is_wifi;
+    int last_http_status;
+    char chat_error_msg[JOT_ERR_MSG_MAX];
+} jot_bot_snapshot_t;
 
 esp_err_t jot_backend_start(void);
 void jot_backend_pause(void);
@@ -120,6 +171,25 @@ esp_err_t jot_backend_save_server(const char *host, uint16_t port, const char *f
 void jot_backend_request_health_check(void);
 esp_err_t jot_backend_run_health_check(jot_health_t *out);
 void jot_backend_get_effective_server(char *host, size_t host_size, uint16_t *port, char *fallback_ip, size_t ip_size);
+
+void jot_backend_bot_open(void);
+void jot_backend_bot_close(void);
+void jot_backend_bot_get_snapshot(jot_bot_snapshot_t *out);
+size_t jot_backend_bot_get_messages(jot_bot_message_t *out, size_t max_msgs);
+void jot_backend_bot_poll_state(void);
+void jot_backend_bot_fetch_latest(void);
+void jot_backend_bot_load_older(void);
+void jot_backend_bot_record_start(void);
+void jot_backend_bot_record_stop(void);
+void jot_backend_bot_record_cancel(void);
+void jot_backend_bot_cancel_op(void);
+void jot_backend_bot_retry_transcribe(void);
+void jot_backend_bot_set_reply_to(const char *question_id);
+void jot_backend_bot_update_draft(const char *text, bool mark_spoken);
+void jot_backend_bot_send_draft(void);
+void jot_backend_bot_send_option(const char *question_id, const char *option_text);
+void jot_backend_bot_discard_draft(void);
+void jot_backend_bot_back_to_review(void);
 
 esp_err_t jot_serial_console_start(void);
 

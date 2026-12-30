@@ -86,6 +86,12 @@ typedef enum {
     CMD_HIST_REFRESH,
     CMD_HIST_UNDO,
     CMD_HIST_KEEP,
+    CMD_BOT_POLL_STATE,
+    CMD_BOT_FETCH_CHAT,
+    CMD_BOT_RECORD_START,
+    CMD_BOT_RETRY_TRANSCRIBE,
+    CMD_BOT_SEND_MESSAGE,
+    CMD_BOT_CLOSE,
     CMD_EXIT,
 } jot_cmd_type_t;
 
@@ -126,6 +132,18 @@ static atomic_uint s_audio_level = 0;
 static atomic_uint s_progress_pct = 0;
 static atomic_int s_progress_stage = JOT_PROGRESS_CONNECTING;
 static atomic_bool s_health_running = false;
+
+static jot_bot_snapshot_t *s_bot_snap = NULL;
+static jot_bot_message_t *s_bot_msgs = NULL;
+static size_t s_bot_msg_count = 0;
+static char s_bot_oldest_at[JOT_BOT_AT_MAX];
+static int s_bot_prev_unread = -1;
+static int s_bot_prev_open_turns = 0;
+static atomic_bool s_bot_poll_queued = false;
+static atomic_bool s_bot_rec_active = false;
+static char s_bot_opt_reply_to[JOT_ID_MAX];
+static char s_bot_opt_body[JOT_BOT_OPT_MAX];
+static char s_bot_send_draft_reply_to[JOT_ID_MAX];
 
 static void log_mem(const char *phase)
 {
@@ -325,6 +343,171 @@ static void set_state_locked(jot_state_t st)
     }
     s_snap->state = st;
     s_snap->state_rev++;
+}
+
+static bool ensure_bot_alloc_locked(void)
+{
+    if (!s_bot_snap) {
+        s_bot_snap = (jot_bot_snapshot_t *)heap_caps_calloc(
+            1, sizeof(jot_bot_snapshot_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!s_bot_snap) {
+            s_bot_snap = (jot_bot_snapshot_t *)calloc(1, sizeof(jot_bot_snapshot_t));
+        }
+    }
+    if (!s_bot_msgs) {
+        s_bot_msgs = (jot_bot_message_t *)heap_caps_calloc(
+            JOT_BOT_MAX_MSGS, sizeof(jot_bot_message_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!s_bot_msgs) {
+            s_bot_msgs = (jot_bot_message_t *)calloc(JOT_BOT_MAX_MSGS, sizeof(jot_bot_message_t));
+        }
+    }
+    return s_bot_snap != NULL && s_bot_msgs != NULL;
+}
+
+static void set_bot_composer_locked(jot_bot_ui_state_t st)
+{
+    if (!s_bot_snap) {
+        return;
+    }
+    s_bot_snap->composer = st;
+    s_bot_snap->composer_rev++;
+}
+
+static bool is_all_digits(const char *s)
+{
+    if (!s || !s[0]) {
+        return false;
+    }
+    for (const char *p = s; *p; ++p) {
+        if (!isdigit((unsigned char)*p)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static int compare_bot_at(const char *a, const char *b)
+{
+    const bool a_empty = (!a || !a[0]);
+    const bool b_empty = (!b || !b[0]);
+    if (a_empty && b_empty) {
+        return 0;
+    }
+    if (a_empty) {
+        return 1;
+    }
+    if (b_empty) {
+        return -1;
+    }
+    if (is_all_digits(a) && is_all_digits(b)) {
+        const size_t la = strlen(a);
+        const size_t lb = strlen(b);
+        if (la != lb) {
+            return (la < lb) ? -1 : 1;
+        }
+    }
+    return strcmp(a, b);
+}
+
+static void sort_bot_messages_locked(void)
+{
+    if (!s_bot_msgs || s_bot_msg_count < 2) {
+        return;
+    }
+    /* Insertion sort (<=60 items) preserving relative order on equal timestamps. */
+    jot_bot_message_t *tmp = (jot_bot_message_t *)heap_caps_malloc(
+        sizeof(jot_bot_message_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!tmp) {
+        tmp = (jot_bot_message_t *)malloc(sizeof(jot_bot_message_t));
+    }
+    if (!tmp) {
+        return;
+    }
+    for (size_t i = 1; i < s_bot_msg_count; ++i) {
+        *tmp = s_bot_msgs[i];
+        size_t j = i;
+        while (j > 0 && compare_bot_at(s_bot_msgs[j - 1].at, tmp->at) > 0) {
+            s_bot_msgs[j] = s_bot_msgs[j - 1];
+            --j;
+        }
+        s_bot_msgs[j] = *tmp;
+    }
+    free(tmp);
+}
+
+static void publish_bot_state_locked(const jot_bot_state_t *st)
+{
+    if (!st) {
+        return;
+    }
+    if (s_bot_snap) {
+        s_bot_snap->state = *st;
+        s_bot_snap->has_state = true;
+        s_bot_snap->state_rev++;
+    }
+    if (s_snap) {
+        s_snap->bot_state_valid = true;
+        s_snap->bot_unread = st->unread;
+        s_snap->bot_needs = st->needs;
+        s_snap->bot_open_turns = st->open_turns;
+    }
+}
+
+static bool merge_bot_messages_locked(
+    const jot_bot_message_t *incoming,
+    size_t count,
+    bool is_older_page,
+    bool *out_added_bot_reply)
+{
+    if (out_added_bot_reply) {
+        *out_added_bot_reply = false;
+    }
+    if (!s_bot_msgs || !incoming || count == 0) {
+        return false;
+    }
+    bool changed = false;
+    for (size_t k = 0; k < count; ++k) {
+        const jot_bot_message_t *m = &incoming[k];
+        if (!m->id[0]) {
+            continue;
+        }
+        int existing = -1;
+        for (size_t i = 0; i < s_bot_msg_count; ++i) {
+            if (strcmp(s_bot_msgs[i].id, m->id) == 0) {
+                existing = (int)i;
+                break;
+            }
+        }
+        if (existing >= 0) {
+            if (memcmp(&s_bot_msgs[existing], m, sizeof(*m)) != 0) {
+                s_bot_msgs[existing] = *m;
+                changed = true;
+            }
+        } else {
+            if (s_bot_msg_count >= JOT_BOT_MAX_MSGS) {
+                if (is_older_page) {
+                    continue;
+                }
+                /* Evict oldest item to make room for newer messages. */
+                memmove(&s_bot_msgs[0], &s_bot_msgs[1],
+                        (JOT_BOT_MAX_MSGS - 1) * sizeof(jot_bot_message_t));
+                s_bot_msg_count = JOT_BOT_MAX_MSGS - 1;
+            }
+            s_bot_msgs[s_bot_msg_count++] = *m;
+            changed = true;
+            if (!m->mine && out_added_bot_reply) {
+                *out_added_bot_reply = true;
+            }
+        }
+    }
+    if (changed) {
+        sort_bot_messages_locked();
+        if (s_bot_snap) {
+            s_bot_snap->msg_count = (uint16_t)s_bot_msg_count;
+            s_bot_snap->msgs_rev++;
+        }
+    }
+    return changed;
 }
 
 static void free_wav_buffer(void)
@@ -839,11 +1022,15 @@ static void copy_cfg_snapshot(jot_config_t *out)
     unlock_state();
 }
 
-static void do_transcribe_wav(void)
+static void do_transcribe_wav(bool for_bot)
 {
     if (!s_wav_buf || s_wav_len <= 44) {
         lock_state();
-        set_state_locked(JOT_STATE_IDLE);
+        if (for_bot && s_bot_snap) {
+            set_bot_composer_locked(JOT_BOT_UI_IDLE);
+        } else {
+            set_state_locked(JOT_STATE_IDLE);
+        }
         post_notice_locked("No audio recorded", true);
         unlock_state();
         return;
@@ -853,7 +1040,11 @@ static void do_transcribe_wav(void)
     copy_cfg_snapshot(&cfg);
     if (!cfg.token[0]) {
         lock_state();
-        set_state_locked(JOT_STATE_SETUP_NEEDED);
+        if (for_bot && s_bot_snap) {
+            set_bot_composer_locked(JOT_BOT_UI_IDLE);
+        } else {
+            set_state_locked(JOT_STATE_SETUP_NEEDED);
+        }
         post_notice_locked("Jot token required", true);
         unlock_state();
         return;
@@ -863,11 +1054,19 @@ static void do_transcribe_wav(void)
     jot_ts_get_net_status(&net);
     if (!net.wifi_connected) {
         lock_state();
-        s_snap->error_is_auth = false;
-        s_snap->error_is_wifi = true;
-        s_snap->last_http_status = 0;
-        strlcpy(s_snap->error_msg, "Wi-Fi is disconnected", sizeof(s_snap->error_msg));
-        set_state_locked(JOT_STATE_ERROR_TRANSCRIBE);
+        if (for_bot && s_bot_snap) {
+            s_bot_snap->error_is_auth = false;
+            s_bot_snap->error_is_wifi = true;
+            s_bot_snap->last_http_status = 0;
+            strlcpy(s_bot_snap->error_msg, "Wi-Fi is disconnected", sizeof(s_bot_snap->error_msg));
+            set_bot_composer_locked(JOT_BOT_UI_ERROR_TRANSCRIBE);
+        } else {
+            s_snap->error_is_auth = false;
+            s_snap->error_is_wifi = true;
+            s_snap->last_http_status = 0;
+            strlcpy(s_snap->error_msg, "Wi-Fi is disconnected", sizeof(s_snap->error_msg));
+            set_state_locked(JOT_STATE_ERROR_TRANSCRIBE);
+        }
         unlock_state();
         mbedtls_platform_zeroize(&cfg, sizeof(cfg));
         return;
@@ -881,11 +1080,19 @@ static void do_transcribe_wav(void)
     atomic_store(&s_progress_pct, 0);
     atomic_store(&s_elapsed_ms, 0);
     lock_state();
-    s_snap->error_msg[0] = '\0';
-    s_snap->error_is_auth = false;
-    s_snap->error_is_wifi = false;
-    s_snap->last_http_status = 0;
-    set_state_locked(JOT_STATE_TRANSCRIBING);
+    if (for_bot && s_bot_snap) {
+        s_bot_snap->error_msg[0] = '\0';
+        s_bot_snap->error_is_auth = false;
+        s_bot_snap->error_is_wifi = false;
+        s_bot_snap->last_http_status = 0;
+        set_bot_composer_locked(JOT_BOT_UI_TRANSCRIBING);
+    } else {
+        s_snap->error_msg[0] = '\0';
+        s_snap->error_is_auth = false;
+        s_snap->error_is_wifi = false;
+        s_snap->last_http_status = 0;
+        set_state_locked(JOT_STATE_TRANSCRIBING);
+    }
     unlock_state();
 
     char *text_buf = (char *)heap_caps_malloc(JOT_TEXT_MAX, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -895,13 +1102,19 @@ static void do_transcribe_wav(void)
     if (!text_buf) {
         mbedtls_platform_zeroize(&cfg, sizeof(cfg));
         lock_state();
-        strlcpy(s_snap->error_msg, "Out of memory", sizeof(s_snap->error_msg));
-        set_state_locked(JOT_STATE_ERROR_TRANSCRIBE);
+        if (for_bot && s_bot_snap) {
+            strlcpy(s_bot_snap->error_msg, "Out of memory", sizeof(s_bot_snap->error_msg));
+            set_bot_composer_locked(JOT_BOT_UI_ERROR_TRANSCRIBE);
+        } else {
+            strlcpy(s_snap->error_msg, "Out of memory", sizeof(s_snap->error_msg));
+            set_state_locked(JOT_STATE_ERROR_TRANSCRIBE);
+        }
         unlock_state();
         return;
     }
     text_buf[0] = '\0';
 
+    char job_id[JOT_ID_MAX] = {};
     bool empty_speech = false;
     int http_status = 0;
     char err_msg[JOT_ERR_MSG_MAX] = {};
@@ -909,46 +1122,75 @@ static void do_transcribe_wav(void)
 
     esp_err_t err = jot_client_transcribe_wav(
         s_client, &cfg, s_wav_buf, s_wav_len, &s_abort_op_req, progress_cb, NULL,
-        text_buf, JOT_TEXT_MAX, &empty_speech, &http_status, err_msg, sizeof(err_msg));
+        text_buf, JOT_TEXT_MAX, job_id, sizeof(job_id),
+        &empty_speech, &http_status, err_msg, sizeof(err_msg));
     mbedtls_platform_zeroize(&cfg, sizeof(cfg));
 
     atomic_store(&s_elapsed_ms, (uint32_t)((esp_timer_get_time() - t0) / 1000LL));
 
     if (err == ESP_OK && empty_speech) {
         free_wav_buffer();
-        jot_client_close(s_client);
+        if (!for_bot) {
+            jot_client_close(s_client);
+        }
         lock_state();
-        set_state_locked(JOT_STATE_IDLE);
+        if (for_bot && s_bot_snap) {
+            set_bot_composer_locked(JOT_BOT_UI_IDLE);
+        } else {
+            set_state_locked(JOT_STATE_IDLE);
+        }
         post_notice_locked("No speech detected - tap to try again", false);
         unlock_state();
     } else if (err == ESP_OK) {
         lock_state();
-        strlcpy(s_snap->transcript, text_buf, sizeof(s_snap->transcript));
-        generate_client_ref(s_cfg.device_id, s_client_ref, sizeof(s_client_ref));
-        memset(&s_snap->note, 0, sizeof(s_snap->note));
-        set_state_locked(JOT_STATE_REVIEW);
+        if (for_bot && s_bot_snap) {
+            strlcpy(s_bot_snap->draft_text, text_buf, sizeof(s_bot_snap->draft_text));
+            strlcpy(s_bot_snap->transcription_id, job_id, sizeof(s_bot_snap->transcription_id));
+            s_bot_snap->draft_spoken = true;
+            set_bot_composer_locked(JOT_BOT_UI_REVIEW);
+        } else {
+            strlcpy(s_snap->transcript, text_buf, sizeof(s_snap->transcript));
+            generate_client_ref(s_cfg.device_id, s_client_ref, sizeof(s_client_ref));
+            memset(&s_snap->note, 0, sizeof(s_snap->note));
+            set_state_locked(JOT_STATE_REVIEW);
+        }
         unlock_state();
     } else if (s_abort_op_req) {
         free_wav_buffer();
-        jot_client_close(s_client);
+        if (!for_bot) {
+            jot_client_close(s_client);
+        }
         lock_state();
-        set_state_locked(JOT_STATE_IDLE);
+        if (for_bot && s_bot_snap) {
+            set_bot_composer_locked(JOT_BOT_UI_IDLE);
+        } else {
+            set_state_locked(JOT_STATE_IDLE);
+        }
         post_notice_locked("Cancelled", false);
         unlock_state();
     } else {
         lock_state();
-        s_snap->last_http_status = http_status;
-        s_snap->error_is_auth = (http_status == 401 || http_status == 403);
-        s_snap->error_is_wifi = false;
-        strlcpy(s_snap->error_msg, err_msg[0] ? err_msg : "Upload failed", sizeof(s_snap->error_msg));
-        set_state_locked(JOT_STATE_ERROR_TRANSCRIBE);
+        if (for_bot && s_bot_snap) {
+            s_bot_snap->last_http_status = http_status;
+            s_bot_snap->error_is_auth = (http_status == 401 || http_status == 403);
+            s_bot_snap->error_is_wifi = false;
+            strlcpy(s_bot_snap->error_msg, err_msg[0] ? err_msg : "Upload failed",
+                    sizeof(s_bot_snap->error_msg));
+            set_bot_composer_locked(JOT_BOT_UI_ERROR_TRANSCRIBE);
+        } else {
+            s_snap->last_http_status = http_status;
+            s_snap->error_is_auth = (http_status == 401 || http_status == 403);
+            s_snap->error_is_wifi = false;
+            strlcpy(s_snap->error_msg, err_msg[0] ? err_msg : "Upload failed", sizeof(s_snap->error_msg));
+            set_state_locked(JOT_STATE_ERROR_TRANSCRIBE);
+        }
         unlock_state();
     }
 
     free(text_buf);
 }
 
-static void do_record_start(void)
+static void do_record_start(bool for_bot)
 {
     free_wav_buffer();
 
@@ -957,7 +1199,11 @@ static void do_record_start(void)
     if (largest <= JOT_PSRAM_RESERVE_BYTES + JOT_MIN_CAP_BYTES) {
         lock_state();
         post_notice_locked("Low memory for recording", true);
-        set_state_locked(JOT_STATE_IDLE);
+        if (for_bot && s_bot_snap) {
+            set_bot_composer_locked(JOT_BOT_UI_IDLE);
+        } else {
+            set_state_locked(JOT_STATE_IDLE);
+        }
         unlock_state();
         return;
     }
@@ -971,7 +1217,11 @@ static void do_record_start(void)
     if (!s_wav_buf) {
         lock_state();
         post_notice_locked("PSRAM allocation failed", true);
-        set_state_locked(JOT_STATE_IDLE);
+        if (for_bot && s_bot_snap) {
+            set_bot_composer_locked(JOT_BOT_UI_IDLE);
+        } else {
+            set_state_locked(JOT_STATE_IDLE);
+        }
         unlock_state();
         return;
     }
@@ -989,7 +1239,11 @@ static void do_record_start(void)
         free_wav_buffer();
         lock_state();
         post_notice_locked("Out of internal memory", true);
-        set_state_locked(JOT_STATE_IDLE);
+        if (for_bot && s_bot_snap) {
+            set_bot_composer_locked(JOT_BOT_UI_IDLE);
+        } else {
+            set_state_locked(JOT_STATE_IDLE);
+        }
         unlock_state();
         return;
     }
@@ -1001,7 +1255,11 @@ static void do_record_start(void)
         free_wav_buffer();
         lock_state();
         post_notice_locked("Audio device busy", true);
-        set_state_locked(JOT_STATE_IDLE);
+        if (for_bot && s_bot_snap) {
+            set_bot_composer_locked(JOT_BOT_UI_IDLE);
+        } else {
+            set_state_locked(JOT_STATE_IDLE);
+        }
         unlock_state();
         return;
     }
@@ -1033,22 +1291,31 @@ static void do_record_start(void)
         free_wav_buffer();
         lock_state();
         post_notice_locked("Microphone init failed", true);
-        set_state_locked(JOT_STATE_IDLE);
+        if (for_bot && s_bot_snap) {
+            set_bot_composer_locked(JOT_BOT_UI_IDLE);
+        } else {
+            set_state_locked(JOT_STATE_IDLE);
+        }
         unlock_state();
         return;
     }
 
     s_stop_record_req = false;
     s_cancel_record_req = false;
+    atomic_store(&s_bot_rec_active, for_bot);
     atomic_store(&s_elapsed_ms, 0);
     atomic_store(&s_audio_level, 0);
     lock_state();
-    set_state_locked(JOT_STATE_RECORDING);
+    if (for_bot && s_bot_snap) {
+        set_bot_composer_locked(JOT_BOT_UI_RECORDING);
+    } else {
+        set_state_locked(JOT_STATE_RECORDING);
+    }
     unlock_state();
-    log_mem("record_start");
+    log_mem(for_bot ? "bot_record_start" : "record_start");
 
-    ESP_LOGI(TAG, "Recording started: 16kHz mono (cap=%u B, analog=%.1fdB, digital=+%.1fdB)",
-             (unsigned)cap, (double)analog_db, (double)digital_db);
+    ESP_LOGI(TAG, "Recording started (%s): 16kHz mono (cap=%u B, analog=%.1fdB, digital=+%.1fdB)",
+             for_bot ? "bot" : "jot", (unsigned)cap, (double)analog_db, (double)digital_db);
 
     for (int i = 0; i < JOT_SETTLE_READS && !s_stop_record_req && !s_cancel_record_req; ++i) {
         size_t discard = 0;
@@ -1086,11 +1353,16 @@ static void do_record_start(void)
     free(mono);
     free(raw);
     atomic_store(&s_audio_level, 0);
+    atomic_store(&s_bot_rec_active, false);
 
     if (s_cancel_record_req) {
         free_wav_buffer();
         lock_state();
-        set_state_locked(JOT_STATE_IDLE);
+        if (for_bot && s_bot_snap) {
+            set_bot_composer_locked(JOT_BOT_UI_IDLE);
+        } else {
+            set_state_locked(JOT_STATE_IDLE);
+        }
         unlock_state();
         return;
     }
@@ -1098,7 +1370,11 @@ static void do_record_start(void)
     if (pcm_bytes < JOT_MIN_REC_BYTES) {
         free_wav_buffer();
         lock_state();
-        set_state_locked(JOT_STATE_IDLE);
+        if (for_bot && s_bot_snap) {
+            set_bot_composer_locked(JOT_BOT_UI_IDLE);
+        } else {
+            set_state_locked(JOT_STATE_IDLE);
+        }
         post_notice_locked("Hold or speak a bit longer", false);
         unlock_state();
         return;
@@ -1109,7 +1385,7 @@ static void do_record_start(void)
     ESP_LOGI(TAG, "Captured %u bytes PCM (%u ms)", (unsigned)pcm_bytes,
              (unsigned)(((uint64_t)pcm_bytes * 1000ULL) / JOT_BYTES_PER_SEC));
 
-    do_transcribe_wav();
+    do_transcribe_wav(for_bot);
 }
 
 static void do_send_capture(void)
@@ -1607,6 +1883,373 @@ static void do_history_keep(uint32_t seq)
     }
 }
 
+static void do_bot_mark_read_locked_net(const jot_config_t *cfg)
+{
+    int status = 0;
+    char err_msg[JOT_ERR_MSG_MAX] = {};
+    esp_err_t err = jot_client_bot_mark_read(
+        s_client, cfg, &s_abort_op_req, &status, err_msg, sizeof(err_msg));
+    if (err == ESP_OK) {
+        lock_state();
+        if (s_bot_snap) {
+            s_bot_snap->state.unread = 0;
+            s_bot_snap->state_rev++;
+        }
+        if (s_snap) {
+            s_snap->bot_unread = 0;
+        }
+        s_bot_prev_unread = 0;
+        unlock_state();
+    } else {
+        ESP_LOGW(TAG, "bot mark_read failed: %s (http=%d)",
+                 err_msg[0] ? err_msg : esp_err_to_name(err), status);
+    }
+}
+
+static void do_bot_fetch_chat(uint8_t mode)
+{
+    /* mode: 0 = initial/latest (limit=20), 1 = recent merge (limit=10), 2 = load older (limit=20) */
+    jot_config_t cfg;
+    if (!prepare_history_net(&cfg)) {
+        lock_state();
+        if (s_bot_snap) {
+            s_bot_snap->loading_initial = false;
+            s_bot_snap->loading_older = false;
+            s_bot_snap->loading_recent = false;
+            strlcpy(s_bot_snap->chat_error_msg, "Network or token unavailable",
+                    sizeof(s_bot_snap->chat_error_msg));
+            s_bot_snap->msgs_rev++;
+        }
+        unlock_state();
+        return;
+    }
+
+    char before_at[JOT_BOT_AT_MAX] = {};
+    const bool is_older = (mode == 2);
+    const int limit = (mode == 1) ? 10 : 20;
+
+    lock_state();
+    if (!ensure_bot_alloc_locked()) {
+        unlock_state();
+        mbedtls_platform_zeroize(&cfg, sizeof(cfg));
+        return;
+    }
+    if (is_older) {
+        strlcpy(before_at, s_bot_oldest_at, sizeof(before_at));
+        if (!before_at[0] && s_bot_msg_count > 0) {
+            strlcpy(before_at, s_bot_msgs[0].at, sizeof(before_at));
+        }
+        s_bot_snap->loading_older = true;
+    } else if (mode == 1) {
+        s_bot_snap->loading_recent = true;
+    } else {
+        s_bot_snap->loading_initial = true;
+    }
+    s_bot_snap->chat_error_msg[0] = '\0';
+    s_bot_snap->msgs_rev++;
+    unlock_state();
+
+    if (is_older && !before_at[0]) {
+        mbedtls_platform_zeroize(&cfg, sizeof(cfg));
+        lock_state();
+        if (s_bot_snap) {
+            s_bot_snap->loading_older = false;
+            s_bot_snap->has_more = false;
+            s_bot_snap->msgs_rev++;
+        }
+        unlock_state();
+        return;
+    }
+
+    jot_bot_message_t *page_msgs = (jot_bot_message_t *)heap_caps_calloc(
+        (size_t)limit, sizeof(jot_bot_message_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!page_msgs) {
+        page_msgs = (jot_bot_message_t *)calloc((size_t)limit, sizeof(jot_bot_message_t));
+    }
+    if (!page_msgs) {
+        mbedtls_platform_zeroize(&cfg, sizeof(cfg));
+        lock_state();
+        if (s_bot_snap) {
+            s_bot_snap->loading_initial = false;
+            s_bot_snap->loading_older = false;
+            s_bot_snap->loading_recent = false;
+            strlcpy(s_bot_snap->chat_error_msg, "Out of memory", sizeof(s_bot_snap->chat_error_msg));
+            s_bot_snap->msgs_rev++;
+        }
+        unlock_state();
+        return;
+    }
+
+    jot_bot_chat_page_t page;
+    memset(&page, 0, sizeof(page));
+    int status = 0;
+    char err_msg[JOT_ERR_MSG_MAX] = {};
+    s_abort_op_req = false;
+
+    esp_err_t err = jot_client_bot_get_chat(
+        s_client, &cfg, limit, is_older ? before_at : NULL,
+        &s_abort_op_req, page_msgs, (size_t)limit, &page,
+        &status, err_msg, sizeof(err_msg));
+
+    bool should_mark_read = false;
+    lock_state();
+    if (s_bot_snap) {
+        s_bot_snap->loading_initial = false;
+        s_bot_snap->loading_older = false;
+        s_bot_snap->loading_recent = false;
+        if (err == ESP_OK) {
+            bool added_bot_reply = false;
+            (void)merge_bot_messages_locked(page_msgs, page.msg_count, is_older, &added_bot_reply);
+            if (!is_older) {
+                if (!s_bot_snap->loaded_once) {
+                    s_bot_snap->has_more = page.has_more;
+                }
+            } else {
+                s_bot_snap->has_more = page.has_more;
+            }
+            if (page.oldest_at[0] &&
+                    (!s_bot_oldest_at[0] || compare_bot_at(page.oldest_at, s_bot_oldest_at) < 0)) {
+                strlcpy(s_bot_oldest_at, page.oldest_at, sizeof(s_bot_oldest_at));
+            }
+            if (!s_bot_oldest_at[0] && s_bot_msg_count > 0) {
+                strlcpy(s_bot_oldest_at, s_bot_msgs[0].at, sizeof(s_bot_oldest_at));
+            }
+            s_bot_snap->last_load_was_older = is_older;
+            s_bot_snap->loaded_once = true;
+            s_bot_snap->chat_error_msg[0] = '\0';
+            if (page.has_state) {
+                publish_bot_state_locked(&page.state);
+                s_bot_prev_unread = page.state.unread;
+                s_bot_prev_open_turns = page.state.open_turns;
+            } else {
+                if (s_bot_prev_unread < 0) {
+                    s_bot_prev_unread = page.unread;
+                }
+                if (page.state.bot_display_name[0] && !s_bot_snap->state.bot_display_name[0]) {
+                    strlcpy(s_bot_snap->state.bot_display_name, page.state.bot_display_name,
+                            sizeof(s_bot_snap->state.bot_display_name));
+                    s_bot_snap->state_rev++;
+                }
+                if (s_snap) {
+                    s_snap->bot_unread = page.unread;
+                }
+            }
+            s_bot_snap->msgs_rev++;
+            const int unread_now = page.has_state ? page.state.unread : page.unread;
+            should_mark_read = s_bot_snap->active && !is_older &&
+                               (added_bot_reply || unread_now > 0);
+        } else if (!s_abort_op_req) {
+            strlcpy(s_bot_snap->chat_error_msg,
+                    err_msg[0] ? err_msg : "Failed loading chat",
+                    sizeof(s_bot_snap->chat_error_msg));
+            s_bot_snap->msgs_rev++;
+        }
+    }
+    unlock_state();
+    free(page_msgs);
+
+    if (should_mark_read && !s_abort_op_req) {
+        do_bot_mark_read_locked_net(&cfg);
+    }
+    mbedtls_platform_zeroize(&cfg, sizeof(cfg));
+}
+
+static void do_bot_poll_state(bool force_allow_fetch)
+{
+    atomic_store(&s_bot_poll_queued, false);
+    jot_config_t cfg;
+    copy_cfg_snapshot(&cfg);
+    if (!cfg.token[0]) {
+        mbedtls_platform_zeroize(&cfg, sizeof(cfg));
+        return;
+    }
+    jot_net_status_t net = {};
+    jot_ts_get_net_status(&net);
+    if (!net.wifi_connected) {
+        mbedtls_platform_zeroize(&cfg, sizeof(cfg));
+        return;
+    }
+    if (cfg.auto_ts && !net.ts_enabled) {
+        (void)jot_ts_set_enabled(true);
+    }
+
+    jot_bot_state_t st;
+    int status = 0;
+    char err_msg[JOT_ERR_MSG_MAX] = {};
+    s_abort_op_req = false;
+    esp_err_t err = jot_client_bot_get_state(
+        s_client, &cfg, &s_abort_op_req, &st, &status, err_msg, sizeof(err_msg));
+    mbedtls_platform_zeroize(&cfg, sizeof(cfg));
+
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "bot state poll failed: %s (http=%d)",
+                 err_msg[0] ? err_msg : esp_err_to_name(err), status);
+        return;
+    }
+
+    bool should_fetch_recent = false;
+    bool bot_active = false;
+    lock_state();
+    if (s_bot_snap) {
+        bot_active = s_bot_snap->active;
+        const int prev_unread = s_bot_prev_unread;
+        const int prev_open = s_bot_prev_open_turns;
+        publish_bot_state_locked(&st);
+        if (force_allow_fetch && bot_active && s_bot_snap->loaded_once) {
+            if ((prev_unread >= 0 && st.unread > prev_unread) ||
+                    (prev_open > 0 && st.open_turns == 0)) {
+                should_fetch_recent = true;
+            }
+        }
+        s_bot_prev_unread = st.unread;
+        s_bot_prev_open_turns = st.open_turns;
+    }
+    unlock_state();
+
+    if (should_fetch_recent && !s_abort_op_req) {
+        do_bot_fetch_chat(1);
+    }
+}
+
+static void do_bot_send_message(bool is_option)
+{
+    jot_config_t cfg;
+    if (!prepare_history_net(&cfg)) {
+        lock_state();
+        if (s_bot_snap) {
+            s_bot_snap->last_send_was_option = is_option;
+            strlcpy(s_bot_snap->error_msg, "Network or token unavailable",
+                    sizeof(s_bot_snap->error_msg));
+            if (is_option) {
+                post_notice_locked("Network or token unavailable", true);
+                set_bot_composer_locked(JOT_BOT_UI_IDLE);
+            } else {
+                set_bot_composer_locked(JOT_BOT_UI_ERROR_SEND);
+            }
+        }
+        unlock_state();
+        return;
+    }
+
+    char *body_copy = (char *)heap_caps_malloc(JOT_TEXT_MAX, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!body_copy) {
+        body_copy = (char *)malloc(JOT_TEXT_MAX);
+    }
+    if (!body_copy) {
+        mbedtls_platform_zeroize(&cfg, sizeof(cfg));
+        return;
+    }
+
+    bool spoken = false;
+    char trans_id[JOT_ID_MAX] = {};
+    char reply_to[JOT_ID_MAX] = {};
+
+    lock_state();
+    if (!ensure_bot_alloc_locked()) {
+        unlock_state();
+        free(body_copy);
+        mbedtls_platform_zeroize(&cfg, sizeof(cfg));
+        return;
+    }
+    if (is_option) {
+        strlcpy(body_copy, s_bot_opt_body, JOT_TEXT_MAX);
+        strlcpy(reply_to, s_bot_opt_reply_to, sizeof(reply_to));
+        spoken = false;
+    } else {
+        strlcpy(body_copy, s_bot_snap->draft_text, JOT_TEXT_MAX);
+        spoken = s_bot_snap->draft_spoken;
+        if (spoken) {
+            strlcpy(trans_id, s_bot_snap->transcription_id, sizeof(trans_id));
+        }
+        strlcpy(reply_to, s_bot_send_draft_reply_to, sizeof(reply_to));
+    }
+    s_bot_snap->error_msg[0] = '\0';
+    s_bot_snap->error_is_auth = false;
+    s_bot_snap->error_is_wifi = false;
+    s_bot_snap->last_http_status = 0;
+    s_bot_snap->last_send_was_option = is_option;
+    set_bot_composer_locked(JOT_BOT_UI_SENDING);
+    unlock_state();
+
+    jot_bot_message_t *created = (jot_bot_message_t *)heap_caps_calloc(
+        1, sizeof(jot_bot_message_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!created) {
+        created = (jot_bot_message_t *)calloc(1, sizeof(jot_bot_message_t));
+    }
+    int status = 0;
+    char err_msg[JOT_ERR_MSG_MAX] = {};
+    s_abort_op_req = false;
+
+    esp_err_t err = jot_client_bot_send_message(
+        s_client, &cfg, body_copy, spoken, trans_id, reply_to,
+        &s_abort_op_req, created, &status, err_msg, sizeof(err_msg));
+    mbedtls_platform_zeroize(&cfg, sizeof(cfg));
+    free(body_copy);
+
+    if (err == ESP_OK) {
+        if (!is_option) {
+            free_wav_buffer();
+        }
+        lock_state();
+        if (created && created->id[0]) {
+            (void)merge_bot_messages_locked(created, 1, false, NULL);
+        }
+        if (reply_to[0] && s_bot_msgs) {
+            for (size_t i = 0; i < s_bot_msg_count; ++i) {
+                if (strcmp(s_bot_msgs[i].id, reply_to) == 0) {
+                    s_bot_msgs[i].answered = true;
+                    if (s_bot_snap) {
+                        s_bot_snap->msgs_rev++;
+                    }
+                    break;
+                }
+            }
+        }
+        if (s_bot_snap) {
+            if (!is_option) {
+                s_bot_snap->draft_text[0] = '\0';
+                s_bot_snap->draft_spoken = false;
+                s_bot_snap->transcription_id[0] = '\0';
+                s_bot_snap->reply_to_id[0] = '\0';
+                s_bot_send_draft_reply_to[0] = '\0';
+            }
+            s_bot_snap->last_load_was_older = false;
+            set_bot_composer_locked(JOT_BOT_UI_IDLE);
+        }
+        unlock_state();
+        free(created);
+
+        /* Immediately refresh state so open_turns triggers 3s polling. */
+        do_bot_poll_state(false);
+    } else if (s_abort_op_req) {
+        free(created);
+        lock_state();
+        if (s_bot_snap) {
+            set_bot_composer_locked(is_option ? JOT_BOT_UI_IDLE : JOT_BOT_UI_REVIEW);
+        }
+        post_notice_locked("Cancelled", false);
+        unlock_state();
+    } else {
+        free(created);
+        lock_state();
+        if (s_bot_snap) {
+            s_bot_snap->last_http_status = status;
+            s_bot_snap->error_is_auth = (status == 401 || status == 403);
+            s_bot_snap->error_is_wifi = false;
+            strlcpy(s_bot_snap->error_msg,
+                    err_msg[0] ? err_msg : "Send failed",
+                    sizeof(s_bot_snap->error_msg));
+            if (is_option) {
+                post_notice_locked(s_bot_snap->error_msg, true);
+                set_bot_composer_locked(JOT_BOT_UI_IDLE);
+            } else {
+                set_bot_composer_locked(JOT_BOT_UI_ERROR_SEND);
+            }
+        }
+        unlock_state();
+    }
+}
+
 static void jot_worker_task(void *arg)
 {
     (void)arg;
@@ -1634,10 +2277,10 @@ static void jot_worker_task(void *arg)
             }
             break;
         case CMD_RECORD_START:
-            do_record_start();
+            do_record_start(false);
             break;
         case CMD_RETRY_TRANSCRIBE:
-            do_transcribe_wav();
+            do_transcribe_wav(false);
             break;
         case CMD_SEND_CAPTURE:
             do_send_capture();
@@ -1667,6 +2310,25 @@ static void jot_worker_task(void *arg)
             break;
         case CMD_HIST_KEEP:
             do_history_keep(cmd.seq);
+            break;
+        case CMD_BOT_POLL_STATE:
+            do_bot_poll_state(true);
+            break;
+        case CMD_BOT_FETCH_CHAT:
+            do_bot_fetch_chat(cmd.index);
+            break;
+        case CMD_BOT_RECORD_START:
+            do_record_start(true);
+            break;
+        case CMD_BOT_RETRY_TRANSCRIBE:
+            do_transcribe_wav(true);
+            break;
+        case CMD_BOT_SEND_MESSAGE:
+            do_bot_send_message(cmd.index != 0);
+            break;
+        case CMD_BOT_CLOSE:
+            jot_client_close(s_client);
+            free_wav_buffer();
             break;
         default:
             break;
@@ -1708,7 +2370,7 @@ esp_err_t jot_backend_start(void)
         s_mutex = xSemaphoreCreateMutex();
     }
     if (!s_cmd_queue) {
-        s_cmd_queue = xQueueCreate(8, sizeof(jot_cmd_t));
+        s_cmd_queue = xQueueCreate(16, sizeof(jot_cmd_t));
     }
     if (!s_events) {
         s_events = xEventGroupCreate();
@@ -1754,7 +2416,8 @@ void jot_backend_pause(void)
         return;
     }
     lock_state();
-    const bool recording = (s_snap && s_snap->state == JOT_STATE_RECORDING);
+    const bool recording = (s_snap && s_snap->state == JOT_STATE_RECORDING) ||
+                           atomic_load(&s_bot_rec_active);
     unlock_state();
     if (recording) {
         s_cancel_record_req = true;
@@ -1780,7 +2443,17 @@ void jot_backend_stop(void)
     free(s_history);
     s_history = NULL;
     s_current_note_seq = 0;
+    free(s_bot_msgs);
+    s_bot_msgs = NULL;
+    s_bot_msg_count = 0;
+    free(s_bot_snap);
+    s_bot_snap = NULL;
+    s_bot_oldest_at[0] = '\0';
+    s_bot_prev_unread = -1;
+    s_bot_prev_open_turns = 0;
     unlock_state();
+    atomic_store(&s_bot_poll_queued, false);
+    atomic_store(&s_bot_rec_active, false);
     s_client_ref[0] = '\0';
 }
 
@@ -2173,4 +2846,215 @@ void jot_backend_request_health_check(void)
         return;
     }
     enqueue_cmd(CMD_HEALTH_CHECK, 0);
+}
+
+void jot_backend_bot_open(void)
+{
+    lock_state();
+    if (!ensure_bot_alloc_locked()) {
+        unlock_state();
+        return;
+    }
+    s_bot_snap->active = true;
+    s_bot_snap->chat_error_msg[0] = '\0';
+    s_bot_snap->msgs_rev++;
+    s_bot_snap->state_rev++;
+    const bool need_initial = !s_bot_snap->loaded_once;
+    unlock_state();
+
+    s_abort_op_req = false;
+    enqueue_cmd(CMD_BOT_FETCH_CHAT, need_initial ? 0 : 1);
+    jot_backend_bot_poll_state();
+}
+
+void jot_backend_bot_close(void)
+{
+    bool rec = atomic_load(&s_bot_rec_active);
+    if (rec) {
+        s_cancel_record_req = true;
+        for (int i = 0; i < 50 && audio_session_get_owner() == AUDIO_OWNER_JOT; ++i) {
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
+    }
+    s_abort_op_req = true;
+    lock_state();
+    if (s_bot_snap) {
+        s_bot_snap->active = false;
+        s_bot_snap->loading_initial = false;
+        s_bot_snap->loading_older = false;
+        s_bot_snap->loading_recent = false;
+        if (s_bot_snap->composer == JOT_BOT_UI_RECORDING ||
+                s_bot_snap->composer == JOT_BOT_UI_TRANSCRIBING ||
+                s_bot_snap->composer == JOT_BOT_UI_SENDING) {
+            set_bot_composer_locked(JOT_BOT_UI_IDLE);
+        }
+    }
+    unlock_state();
+    atomic_store(&s_bot_poll_queued, false);
+    enqueue_cmd(CMD_BOT_CLOSE, 0);
+}
+
+void jot_backend_bot_get_snapshot(jot_bot_snapshot_t *out)
+{
+    if (!out) {
+        return;
+    }
+    lock_state();
+    if (s_bot_snap) {
+        *out = *s_bot_snap;
+    } else {
+        memset(out, 0, sizeof(*out));
+    }
+    unlock_state();
+    out->elapsed_ms = (uint32_t)atomic_load(&s_elapsed_ms);
+    out->audio_level = (uint8_t)atomic_load(&s_audio_level);
+    out->progress_pct = (uint8_t)atomic_load(&s_progress_pct);
+    out->progress_stage = (jot_progress_stage_t)atomic_load(&s_progress_stage);
+}
+
+size_t jot_backend_bot_get_messages(jot_bot_message_t *out, size_t max_msgs)
+{
+    if (!out || max_msgs == 0) {
+        return 0;
+    }
+    size_t n = 0;
+    lock_state();
+    if (s_bot_msgs && s_bot_msg_count > 0) {
+        n = s_bot_msg_count < max_msgs ? s_bot_msg_count : max_msgs;
+        memcpy(out, s_bot_msgs, n * sizeof(jot_bot_message_t));
+    }
+    unlock_state();
+    return n;
+}
+
+void jot_backend_bot_poll_state(void)
+{
+    bool expected = false;
+    if (!atomic_compare_exchange_strong(&s_bot_poll_queued, &expected, true)) {
+        return;
+    }
+    enqueue_cmd(CMD_BOT_POLL_STATE, 0);
+}
+
+void jot_backend_bot_fetch_latest(void)
+{
+    enqueue_cmd(CMD_BOT_FETCH_CHAT, 0);
+}
+
+void jot_backend_bot_load_older(void)
+{
+    enqueue_cmd(CMD_BOT_FETCH_CHAT, 2);
+}
+
+void jot_backend_bot_record_start(void)
+{
+    lock_state();
+    if (s_bot_snap) {
+        strlcpy(s_bot_send_draft_reply_to, s_bot_snap->reply_to_id,
+                sizeof(s_bot_send_draft_reply_to));
+    }
+    unlock_state();
+    enqueue_cmd(CMD_BOT_RECORD_START, 0);
+}
+
+void jot_backend_bot_record_stop(void)
+{
+    s_stop_record_req = true;
+}
+
+void jot_backend_bot_record_cancel(void)
+{
+    s_cancel_record_req = true;
+}
+
+void jot_backend_bot_cancel_op(void)
+{
+    s_abort_op_req = true;
+}
+
+void jot_backend_bot_retry_transcribe(void)
+{
+    enqueue_cmd(CMD_BOT_RETRY_TRANSCRIBE, 0);
+}
+
+void jot_backend_bot_set_reply_to(const char *question_id)
+{
+    lock_state();
+    if (s_bot_snap) {
+        strlcpy(s_bot_snap->reply_to_id, question_id ? question_id : "",
+                sizeof(s_bot_snap->reply_to_id));
+        strlcpy(s_bot_send_draft_reply_to, s_bot_snap->reply_to_id,
+                sizeof(s_bot_send_draft_reply_to));
+        s_bot_snap->composer_rev++;
+    }
+    unlock_state();
+}
+
+void jot_backend_bot_update_draft(const char *text, bool mark_spoken)
+{
+    lock_state();
+    if (!ensure_bot_alloc_locked()) {
+        unlock_state();
+        return;
+    }
+    strlcpy(s_bot_snap->draft_text, text ? text : "", sizeof(s_bot_snap->draft_text));
+    if (!mark_spoken) {
+        s_bot_snap->draft_spoken = false;
+        s_bot_snap->transcription_id[0] = '\0';
+    }
+    if (s_bot_snap->draft_text[0]) {
+        set_bot_composer_locked(JOT_BOT_UI_REVIEW);
+    } else {
+        set_bot_composer_locked(JOT_BOT_UI_IDLE);
+    }
+    unlock_state();
+}
+
+void jot_backend_bot_send_draft(void)
+{
+    enqueue_cmd(CMD_BOT_SEND_MESSAGE, 0);
+}
+
+void jot_backend_bot_send_option(const char *question_id, const char *option_text)
+{
+    if (!option_text || !option_text[0]) {
+        return;
+    }
+    lock_state();
+    if (!ensure_bot_alloc_locked()) {
+        unlock_state();
+        return;
+    }
+    strlcpy(s_bot_opt_reply_to, question_id ? question_id : "", sizeof(s_bot_opt_reply_to));
+    strlcpy(s_bot_opt_body, option_text, sizeof(s_bot_opt_body));
+    set_bot_composer_locked(JOT_BOT_UI_SENDING);
+    unlock_state();
+    enqueue_cmd(CMD_BOT_SEND_MESSAGE, 1);
+}
+
+void jot_backend_bot_discard_draft(void)
+{
+    lock_state();
+    if (s_bot_snap) {
+        s_bot_snap->draft_text[0] = '\0';
+        s_bot_snap->draft_spoken = false;
+        s_bot_snap->transcription_id[0] = '\0';
+        s_bot_snap->reply_to_id[0] = '\0';
+        s_bot_send_draft_reply_to[0] = '\0';
+        s_bot_snap->error_msg[0] = '\0';
+        s_bot_snap->error_is_auth = false;
+        s_bot_snap->error_is_wifi = false;
+        s_bot_snap->last_http_status = 0;
+        set_bot_composer_locked(JOT_BOT_UI_IDLE);
+    }
+    unlock_state();
+}
+
+void jot_backend_bot_back_to_review(void)
+{
+    lock_state();
+    if (s_bot_snap) {
+        set_bot_composer_locked(JOT_BOT_UI_REVIEW);
+    }
+    unlock_state();
 }

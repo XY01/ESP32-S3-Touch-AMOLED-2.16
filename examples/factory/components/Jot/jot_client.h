@@ -26,6 +26,14 @@ extern "C" {
 #define JOT_ERR_MSG_MAX     128
 #define JOT_MAX_OUTCOMES    8
 
+#define JOT_BOT_STATE_MAX   24
+#define JOT_BOT_LINE_MAX    128
+#define JOT_BOT_NAME_MAX    48
+#define JOT_BOT_AT_MAX      40
+#define JOT_BOT_BODY_MAX    1536
+#define JOT_BOT_OPT_MAX     64
+#define JOT_BOT_MAX_OPTIONS 6
+
 typedef struct {
     char token[JOT_TOKEN_MAX];
     char host[JOT_HOST_MAX];
@@ -128,6 +136,8 @@ esp_err_t jot_client_transcribe_wav(
     void *progress_ctx,
     char *out_text,
     size_t out_text_size,
+    char *out_job_id,
+    size_t out_job_id_size,
     bool *out_empty_speech,
     int *out_http_status,
     char *out_error,
@@ -171,6 +181,84 @@ esp_err_t jot_client_keep_note(
     jot_client_t *client,
     const jot_config_t *cfg,
     const char *note_id,
+    const volatile bool *abort_flag,
+    int *out_http_status,
+    char *out_error,
+    size_t out_error_size);
+
+typedef struct {
+    bool enabled;
+    char bot_id[JOT_ID_MAX];
+    char bot_handle[JOT_BOT_NAME_MAX];
+    char bot_display_name[JOT_BOT_NAME_MAX];
+    char state[JOT_BOT_STATE_MAX];
+    char line[JOT_BOT_LINE_MAX];
+    int needs;
+    int unread;
+    int open_turns;
+} jot_bot_state_t;
+
+typedef struct {
+    char id[JOT_ID_MAX];
+    char at[JOT_BOT_AT_MAX];
+    bool mine;
+    bool answered;
+    char kind[16];
+    char body[JOT_BOT_BODY_MAX];
+    char reply_to_id[JOT_ID_MAX];
+    char turn_id[JOT_ID_MAX];
+    uint8_t option_count;
+    char options[JOT_BOT_MAX_OPTIONS][JOT_BOT_OPT_MAX];
+} jot_bot_message_t;
+
+typedef struct {
+    char chat_id[JOT_ID_MAX];
+    bool has_more;
+    bool has_state;
+    jot_bot_state_t state;
+    int unread;
+    char oldest_at[JOT_BOT_AT_MAX];
+    size_t msg_count;
+} jot_bot_chat_page_t;
+
+esp_err_t jot_client_bot_get_state(
+    jot_client_t *client,
+    const jot_config_t *cfg,
+    const volatile bool *abort_flag,
+    jot_bot_state_t *out_state,
+    int *out_http_status,
+    char *out_error,
+    size_t out_error_size);
+
+esp_err_t jot_client_bot_get_chat(
+    jot_client_t *client,
+    const jot_config_t *cfg,
+    int limit,
+    const char *before_at,
+    const volatile bool *abort_flag,
+    jot_bot_message_t *out_msgs,
+    size_t max_msgs,
+    jot_bot_chat_page_t *out_page,
+    int *out_http_status,
+    char *out_error,
+    size_t out_error_size);
+
+esp_err_t jot_client_bot_send_message(
+    jot_client_t *client,
+    const jot_config_t *cfg,
+    const char *body,
+    bool spoken,
+    const char *transcription_id,
+    const char *reply_to,
+    const volatile bool *abort_flag,
+    jot_bot_message_t *out_msg,
+    int *out_http_status,
+    char *out_error,
+    size_t out_error_size);
+
+esp_err_t jot_client_bot_mark_read(
+    jot_client_t *client,
+    const jot_config_t *cfg,
     const volatile bool *abort_flag,
     int *out_http_status,
     char *out_error,
