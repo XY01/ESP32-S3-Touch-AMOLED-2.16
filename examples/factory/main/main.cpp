@@ -25,6 +25,7 @@
 
 #include "Gallery.hpp"
 #include "Jot.hpp"
+#include "jot_backend.h"
 #include "Motion.hpp"
 #include "Settings.hpp"
 #include "SpecAnalyzer.hpp"
@@ -649,4 +650,12 @@ extern "C" void app_main(void)
     ESP_UTILS_CHECK_ERROR_EXIT(
         ui_diagnostics_start(phone, display), "Start UI diagnostics failed"
     );
+#if !CONFIG_UI_DIAGNOSTICS_ENABLE
+    const esp_err_t jot_console_result = jot_serial_console_start();
+    if (jot_console_result != ESP_OK) {
+        ESP_UTILS_LOGW(
+            "Jot serial console unavailable: %s", esp_err_to_name(jot_console_result)
+        );
+    }
+#endif
 }

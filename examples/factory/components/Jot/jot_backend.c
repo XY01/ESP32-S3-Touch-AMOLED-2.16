@@ -1317,6 +1317,105 @@ esp_err_t jot_backend_clear_token(void)
     return jot_backend_save_token("");
 }
 
+esp_err_t jot_backend_get_token_status(bool *out_set, size_t *out_len)
+{
+    if (out_set) {
+        *out_set = false;
+    }
+    if (out_len) {
+        *out_len = 0;
+    }
+    nvs_handle_t h = 0;
+    esp_err_t err = nvs_open(JOT_NVS_NAMESPACE, NVS_READONLY, &h);
+    if (err == ESP_ERR_NVS_NOT_FOUND) {
+        return ESP_OK;
+    }
+    if (err != ESP_OK) {
+        return err;
+    }
+    size_t required = 0;
+    err = nvs_get_str(h, JOT_NVS_KEY_TOKEN, NULL, &required);
+    nvs_close(h);
+    if (err == ESP_ERR_NVS_NOT_FOUND) {
+        return ESP_OK;
+    }
+    if (err != ESP_OK) {
+        return err;
+    }
+    const size_t len = (required > 0) ? (required - 1) : 0;
+    if (out_set) {
+        *out_set = (len > 0);
+    }
+    if (out_len) {
+        *out_len = len;
+    }
+    return ESP_OK;
+}
+
+esp_err_t jot_backend_set_token_only(const char *raw_token, size_t *out_len)
+{
+    if (out_len) {
+        *out_len = 0;
+    }
+    if (!raw_token) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    char token[JOT_TOKEN_MAX + 64];
+    const size_t raw_len = strlen(raw_token);
+    if (raw_len >= sizeof(token)) {
+        return ESP_ERR_INVALID_SIZE;
+    }
+    memcpy(token, raw_token, raw_len + 1);
+    sanitize_token_inplace(token);
+
+    const size_t len = strlen(token);
+    if (len == 0) {
+        mbedtls_platform_zeroize(token, sizeof(token));
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (len >= JOT_TOKEN_MAX) {
+        mbedtls_platform_zeroize(token, sizeof(token));
+        return ESP_ERR_INVALID_SIZE;
+    }
+    for (size_t i = 0; i < len; ++i) {
+        const unsigned char c = (unsigned char)token[i];
+        if (c < 0x20 || c == 0x7F) {
+            mbedtls_platform_zeroize(token, sizeof(token));
+            return ESP_ERR_INVALID_ARG;
+        }
+    }
+
+    nvs_handle_t h = 0;
+    esp_err_t err = nvs_open(JOT_NVS_NAMESPACE, NVS_READWRITE, &h);
+    if (err == ESP_OK) {
+        err = nvs_set_str(h, JOT_NVS_KEY_TOKEN, token);
+        if (err == ESP_OK) {
+            err = nvs_commit(h);
+        }
+        nvs_close(h);
+    }
+
+    if (err == ESP_OK) {
+        lock_state();
+        if (s_snap != NULL) {
+            memcpy(s_cfg.token, token, len + 1);
+            publish_config_locked();
+            if (s_snap->state == JOT_STATE_SETUP_NEEDED) {
+                set_state_locked(JOT_STATE_IDLE);
+            }
+            post_notice_locked("Token saved", false);
+        }
+        unlock_state();
+        if (out_len) {
+            *out_len = len;
+        }
+    }
+
+    mbedtls_platform_zeroize(token, sizeof(token));
+    return err;
+}
+
 esp_err_t jot_backend_save_server(const char *host, uint16_t port, const char *fallback_ip)
 {
     jot_config_t updated;

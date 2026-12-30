@@ -4,6 +4,7 @@ idf_component_register(
         "jot_ts_bridge.cpp"
         "jot_backend.c"
         "jot_client.c"
+        "jot_serial.c"
         "assets/img_app_jot.c"
     INCLUDE_DIRS "."
     REQUIRES
@@ -21,6 +22,7 @@ idf_component_register(
         esp-tls
         mbedtls
         espressif__cjson
+        esp_driver_usb_serial_jtag
         esp_timer
         heap
 )

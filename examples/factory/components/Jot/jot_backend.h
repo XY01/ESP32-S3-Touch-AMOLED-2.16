@@ -80,7 +80,11 @@ void jot_backend_import_sd(void);
 
 esp_err_t jot_backend_save_token(const char *token);
 esp_err_t jot_backend_clear_token(void);
+esp_err_t jot_backend_get_token_status(bool *out_set, size_t *out_len);
+esp_err_t jot_backend_set_token_only(const char *raw_token, size_t *out_len);
 esp_err_t jot_backend_save_server(const char *host, uint16_t port, const char *fallback_ip);
+
+esp_err_t jot_serial_console_start(void);
 
 #ifdef __cplusplus
 }
