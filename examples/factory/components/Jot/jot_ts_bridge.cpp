@@ -7,6 +7,7 @@
 
 #include <cstring>
 
+#include "esp_netif.h"
 #include "Settings.hpp"
 #include "system_status.hpp"
 #include "tailscale_service.hpp"
@@ -59,6 +60,52 @@ extern "C" void jot_ts_get_net_status(jot_net_status_t *out)
         out->ts_state = JOT_TS_OFF;
         strlcpy(out->ts_label, "Off", sizeof(out->ts_label));
     }
+}
+
+extern "C" void jot_ts_get_wifi_ip(char *out, size_t out_size)
+{
+    if (out == nullptr || out_size == 0) {
+        return;
+    }
+    out[0] = '\0';
+    esp_netif_t *sta = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+    if (sta == nullptr) {
+        return;
+    }
+    esp_netif_ip_info_t ip = {};
+    if (esp_netif_get_ip_info(sta, &ip) == ESP_OK && ip.ip.addr != 0) {
+        snprintf(out, out_size, IPSTR, IP2STR(&ip.ip));
+    }
+}
+
+extern "C" esp_err_t jot_ts_get_peer_diag(const char *hostname, const char *fallback_ip, jot_peer_diag_t *out)
+{
+    if (out == nullptr) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    memset(out, 0, sizeof(*out));
+    out->wg_peer_index = -1;
+
+    brookesia::tailscale_service::PeerDiagnostics diag = {};
+    const esp_err_t err = brookesia::tailscale_service::get_peer_diagnostics(hostname, fallback_ip, diag);
+    out->ts_connected = diag.ts_connected;
+    out->derp_connected = diag.derp_connected;
+    out->wg_netif_up = diag.wg_netif_up;
+    strlcpy(out->vpn_ip_str, diag.vpn_ip_str, sizeof(out->vpn_ip_str));
+    out->peer_count = diag.peer_count;
+    out->direct_peer_count = diag.direct_peer_count;
+    out->peer_found = diag.peer_found;
+    out->resolved_by_name = diag.resolved_by_name;
+    strlcpy(out->peer_ip_str, diag.peer_ip_str, sizeof(out->peer_ip_str));
+    strlcpy(out->peer_hostname, diag.peer_hostname, sizeof(out->peer_hostname));
+    out->peer_online = diag.peer_online;
+    out->peer_direct_path = diag.peer_direct_path;
+    strlcpy(out->peer_endpoint, diag.peer_endpoint, sizeof(out->peer_endpoint));
+    out->wg_peer_index = diag.wg_peer_index;
+    out->wg_session_up = diag.wg_session_up;
+    out->has_last_hs_kick = diag.has_last_hs_kick;
+    out->last_hs_kick_age_ms = diag.last_hs_kick_age_ms;
+    return err;
 }
 
 extern "C" esp_err_t jot_ts_set_enabled(bool enabled)

@@ -72,6 +72,52 @@ jot_client_t *jot_client_create(void);
 void jot_client_close(jot_client_t *client);
 void jot_client_destroy(jot_client_t *client);
 
+typedef struct {
+    bool wifi_connected;
+    char wifi_ip[16];
+    bool ts_enabled;
+    int ts_state;
+    char ts_label[24];
+    bool ts_connected;
+    bool derp_connected;
+    bool wg_netif_up;
+    char ts_vpn_ip[16];
+    int peer_count;
+    int direct_peer_count;
+    bool peer_found;
+    bool resolved_by_name;
+    char peer_ip[16];
+    char peer_hostname[64];
+    bool peer_online;
+    bool peer_direct_path;
+    char peer_endpoint[24];
+    int wg_peer_index;
+    bool wg_session_up;
+    bool peer_ready_ok;
+    esp_err_t peer_ready_err;
+    uint32_t peer_ready_ms;
+    bool tcp_ok;
+    int tcp_errno;
+    uint32_t tcp_ms;
+    bool tls_attempted;
+    bool tls_ok;
+    esp_err_t tls_last_err;
+    int tls_mbedtls_err;
+    int tls_cert_flags;
+    int http_status;
+    uint32_t http_ms;
+    bool auth_checked;
+    int auth_http_status;
+    bool ok;
+    char summary[64];
+    char detail[JOT_ERR_MSG_MAX];
+} jot_health_t;
+
+esp_err_t jot_client_check_health(
+    const jot_config_t *cfg,
+    const volatile bool *abort_flag,
+    jot_health_t *out);
+
 esp_err_t jot_client_transcribe_wav(
     jot_client_t *client,
     const jot_config_t *cfg,

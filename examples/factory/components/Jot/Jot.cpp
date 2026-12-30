@@ -181,6 +181,7 @@ bool Jot::run(void)
     _rendered_once = false;
     _last_notice_rev = 0;
     _notice_hide_tick = 0;
+    _auto_health_checked = false;
     memset(_wave_history, 0, sizeof(_wave_history));
     createUi();
 
@@ -362,6 +363,7 @@ void Jot::destroyUi(void)
     _cfg_overlay = nullptr;
     _cfg_ts_switch = nullptr;
     _cfg_ts_val = nullptr;
+    _cfg_health_val = nullptr;
     _cfg_token_val = nullptr;
     _cfg_server_val = nullptr;
     _cfg_clear_btn = nullptr;
@@ -371,6 +373,8 @@ void Jot::destroyUi(void)
     _stage_label = nullptr;
     _progress_bar = nullptr;
     _stage_elapsed_label = nullptr;
+    _idle_health_dot = nullptr;
+    _idle_health_label = nullptr;
     for (size_t i = 0; i < WAVE_BAR_COUNT; ++i) {
         _wave_bars[i] = nullptr;
     }
@@ -466,6 +470,8 @@ void Jot::rebuildView(const jot_snapshot_t &snap)
     _stage_label = nullptr;
     _progress_bar = nullptr;
     _stage_elapsed_label = nullptr;
+    _idle_health_dot = nullptr;
+    _idle_health_label = nullptr;
     for (size_t i = 0; i < WAVE_BAR_COUNT; ++i) {
         _wave_bars[i] = nullptr;
     }
@@ -627,7 +633,35 @@ void Jot::buildIdleView(lv_obj_t *parent)
     lv_label_set_text(hint, "16 kHz mono  -  max 01:30");
     lv_obj_set_style_text_font(hint, &lv_font_montserrat_14, LV_PART_MAIN);
     lv_obj_set_style_text_color(hint, lv_color_hex(COL_DIM), LV_PART_MAIN);
-    lv_obj_align(hint, LV_ALIGN_TOP_MID, 0, 358);
+    lv_obj_align(hint, LV_ALIGN_TOP_MID, 0, 350);
+
+    lv_obj_t *health_pill = lv_button_create(parent);
+    lv_obj_set_height(health_pill, 26);
+    lv_obj_set_width(health_pill, LV_SIZE_CONTENT);
+    lv_obj_align(health_pill, LV_ALIGN_TOP_MID, 0, 372);
+    lv_obj_set_style_radius(health_pill, 13, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(health_pill, lv_color_hex(COL_SURFACE), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(health_pill, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_border_width(health_pill, 1, LV_PART_MAIN);
+    lv_obj_set_style_border_color(health_pill, lv_color_hex(0x1E2837), LV_PART_MAIN);
+    lv_obj_set_style_shadow_width(health_pill, 0, LV_PART_MAIN);
+    lv_obj_set_style_pad_hor(health_pill, 10, LV_PART_MAIN);
+    lv_obj_set_flex_flow(health_pill, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(health_pill, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(health_pill, 6, LV_PART_MAIN);
+    lv_obj_add_event_cb(health_pill, check_health_cb, LV_EVENT_CLICKED, this);
+
+    _idle_health_dot = lv_obj_create(health_pill);
+    lv_obj_remove_style_all(_idle_health_dot);
+    lv_obj_set_size(_idle_health_dot, 7, 7);
+    lv_obj_set_style_radius(_idle_health_dot, LV_RADIUS_CIRCLE, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(_idle_health_dot, lv_color_hex(COL_DIM), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(_idle_health_dot, LV_OPA_COVER, LV_PART_MAIN);
+
+    _idle_health_label = lv_label_create(health_pill);
+    lv_label_set_text(_idle_health_label, "Minty: tap to check");
+    lv_obj_set_style_text_font(_idle_health_label, &lv_font_montserrat_12, LV_PART_MAIN);
+    lv_obj_set_style_text_color(_idle_health_label, lv_color_hex(COL_MUTED), LV_PART_MAIN);
 }
 
 void Jot::buildRecordingView(lv_obj_t *parent)
@@ -1064,6 +1098,34 @@ void Jot::updateLiveWidgets(const jot_snapshot_t &snap)
 {
     const uint32_t now = lv_tick_get();
 
+    if (snap.state == JOT_STATE_IDLE && _idle_health_dot != nullptr && _idle_health_label != nullptr) {
+        uint32_t dot_col = COL_DIM;
+        char htxt[96];
+        switch (snap.health_state) {
+        case JOT_HEALTH_CHECKING:
+            dot_col = COL_AMBER;
+            strlcpy(htxt, "Minty: checking...", sizeof(htxt));
+            break;
+        case JOT_HEALTH_OK:
+            dot_col = COL_GREEN;
+            snprintf(htxt, sizeof(htxt), "Minty: %s",
+                     snap.health_summary[0] ? snap.health_summary : "Ready");
+            break;
+        case JOT_HEALTH_ERROR:
+            dot_col = COL_ERR;
+            snprintf(htxt, sizeof(htxt), "Minty: %s (tap retry)",
+                     snap.health_summary[0] ? snap.health_summary : "Unreachable");
+            break;
+        case JOT_HEALTH_UNKNOWN:
+        default:
+            dot_col = COL_DIM;
+            strlcpy(htxt, "Minty: tap to check", sizeof(htxt));
+            break;
+        }
+        lv_obj_set_style_bg_color(_idle_health_dot, lv_color_hex(dot_col), LV_PART_MAIN);
+        lv_label_set_text(_idle_health_label, htxt);
+    }
+
     if (snap.state == JOT_STATE_RECORDING) {
         if (_timer_label != nullptr) {
             char buf[24];
@@ -1153,8 +1215,8 @@ void Jot::showConfigSheet(void)
     /* Tailscale toggle row */
     lv_obj_t *ts_row = lv_obj_create(sheet);
     lv_obj_remove_style_all(ts_row);
-    lv_obj_set_size(ts_row, 424, 58);
-    lv_obj_set_pos(ts_row, 16, 64);
+    lv_obj_set_size(ts_row, 424, 52);
+    lv_obj_set_pos(ts_row, 16, 58);
     lv_obj_set_style_radius(ts_row, 12, LV_PART_MAIN);
     lv_obj_set_style_bg_color(ts_row, lv_color_hex(COL_SURFACE), LV_PART_MAIN);
     lv_obj_set_style_bg_opa(ts_row, LV_OPA_COVER, LV_PART_MAIN);
@@ -1163,20 +1225,43 @@ void Jot::showConfigSheet(void)
     lv_label_set_text(ts_name, "Tailscale VPN");
     lv_obj_set_style_text_font(ts_name, &lv_font_montserrat_16, LV_PART_MAIN);
     lv_obj_set_style_text_color(ts_name, lv_color_hex(COL_TEXT), LV_PART_MAIN);
-    lv_obj_set_pos(ts_name, 0, 8);
+    lv_obj_set_pos(ts_name, 0, 6);
     _cfg_ts_val = lv_label_create(ts_row);
     lv_label_set_text(_cfg_ts_val, "Off");
     lv_obj_set_style_text_font(_cfg_ts_val, &lv_font_montserrat_14, LV_PART_MAIN);
     lv_obj_set_style_text_color(_cfg_ts_val, lv_color_hex(COL_MUTED), LV_PART_MAIN);
-    lv_obj_set_pos(_cfg_ts_val, 0, 32);
+    lv_obj_set_pos(_cfg_ts_val, 0, 28);
     _cfg_ts_switch = lv_switch_create(ts_row);
     lv_obj_align(_cfg_ts_switch, LV_ALIGN_RIGHT_MID, 0, 0);
     lv_obj_add_event_cb(_cfg_ts_switch, cfg_ts_switch_cb, LV_EVENT_VALUE_CHANGED, this);
 
+    /* Health check row */
+    lv_obj_t *hc_btn = lv_button_create(sheet);
+    lv_obj_set_size(hc_btn, 424, 52);
+    lv_obj_set_pos(hc_btn, 16, 116);
+    lv_obj_set_style_radius(hc_btn, 12, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(hc_btn, lv_color_hex(COL_SURFACE), LV_PART_MAIN);
+    lv_obj_set_style_border_width(hc_btn, 1, LV_PART_MAIN);
+    lv_obj_set_style_border_color(hc_btn, lv_color_hex(COL_BORDER), LV_PART_MAIN);
+    lv_obj_set_style_shadow_width(hc_btn, 0, LV_PART_MAIN);
+    lv_obj_add_event_cb(hc_btn, check_health_cb, LV_EVENT_CLICKED, this);
+    lv_obj_t *hc_n = lv_label_create(hc_btn);
+    lv_label_set_text(hc_n, "Minty Health (tap to test)");
+    lv_obj_set_style_text_font(hc_n, &lv_font_montserrat_14, LV_PART_MAIN);
+    lv_obj_set_style_text_color(hc_n, lv_color_hex(COL_TEXT), LV_PART_MAIN);
+    lv_obj_set_pos(hc_n, 4, 0);
+    _cfg_health_val = lv_label_create(hc_btn);
+    lv_label_set_text(_cfg_health_val, "Not checked");
+    lv_obj_set_width(_cfg_health_val, 396);
+    lv_label_set_long_mode(_cfg_health_val, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_set_style_text_font(_cfg_health_val, &lv_font_montserrat_12, LV_PART_MAIN);
+    lv_obj_set_style_text_color(_cfg_health_val, lv_color_hex(COL_MUTED), LV_PART_MAIN);
+    lv_obj_set_pos(_cfg_health_val, 4, 22);
+
     /* Token row */
     lv_obj_t *tok_btn = lv_button_create(sheet);
-    lv_obj_set_size(tok_btn, 424, 58);
-    lv_obj_set_pos(tok_btn, 16, 132);
+    lv_obj_set_size(tok_btn, 424, 52);
+    lv_obj_set_pos(tok_btn, 16, 174);
     lv_obj_set_style_radius(tok_btn, 12, LV_PART_MAIN);
     lv_obj_set_style_bg_color(tok_btn, lv_color_hex(COL_SURFACE), LV_PART_MAIN);
     lv_obj_set_style_border_width(tok_btn, 1, LV_PART_MAIN);
@@ -1185,19 +1270,19 @@ void Jot::showConfigSheet(void)
     lv_obj_add_event_cb(tok_btn, open_token_kb_cb, LV_EVENT_CLICKED, this);
     lv_obj_t *tok_n = lv_label_create(tok_btn);
     lv_label_set_text(tok_n, "API Token (tap to edit)");
-    lv_obj_set_style_text_font(tok_n, &lv_font_montserrat_16, LV_PART_MAIN);
+    lv_obj_set_style_text_font(tok_n, &lv_font_montserrat_14, LV_PART_MAIN);
     lv_obj_set_style_text_color(tok_n, lv_color_hex(COL_TEXT), LV_PART_MAIN);
-    lv_obj_set_pos(tok_n, 4, 2);
+    lv_obj_set_pos(tok_n, 4, 0);
     _cfg_token_val = lv_label_create(tok_btn);
     lv_label_set_text(_cfg_token_val, "Not set");
     lv_obj_set_style_text_font(_cfg_token_val, &lv_font_montserrat_14, LV_PART_MAIN);
     lv_obj_set_style_text_color(_cfg_token_val, lv_color_hex(COL_CYAN), LV_PART_MAIN);
-    lv_obj_set_pos(_cfg_token_val, 4, 26);
+    lv_obj_set_pos(_cfg_token_val, 4, 22);
 
     /* Server row */
     lv_obj_t *srv_btn = lv_button_create(sheet);
-    lv_obj_set_size(srv_btn, 424, 58);
-    lv_obj_set_pos(srv_btn, 16, 200);
+    lv_obj_set_size(srv_btn, 424, 52);
+    lv_obj_set_pos(srv_btn, 16, 232);
     lv_obj_set_style_radius(srv_btn, 12, LV_PART_MAIN);
     lv_obj_set_style_bg_color(srv_btn, lv_color_hex(COL_SURFACE), LV_PART_MAIN);
     lv_obj_set_style_border_width(srv_btn, 1, LV_PART_MAIN);
@@ -1206,26 +1291,26 @@ void Jot::showConfigSheet(void)
     lv_obj_add_event_cb(srv_btn, open_host_kb_cb, LV_EVENT_CLICKED, this);
     lv_obj_t *srv_n = lv_label_create(srv_btn);
     lv_label_set_text(srv_n, "Server Host");
-    lv_obj_set_style_text_font(srv_n, &lv_font_montserrat_16, LV_PART_MAIN);
+    lv_obj_set_style_text_font(srv_n, &lv_font_montserrat_14, LV_PART_MAIN);
     lv_obj_set_style_text_color(srv_n, lv_color_hex(COL_TEXT), LV_PART_MAIN);
-    lv_obj_set_pos(srv_n, 4, 2);
+    lv_obj_set_pos(srv_n, 4, 0);
     _cfg_server_val = lv_label_create(srv_btn);
     lv_label_set_text(_cfg_server_val, "");
     lv_obj_set_width(_cfg_server_val, 396);
     lv_label_set_long_mode(_cfg_server_val, LV_LABEL_LONG_MODE_DOTS);
-    lv_obj_set_style_text_font(_cfg_server_val, &lv_font_montserrat_14, LV_PART_MAIN);
+    lv_obj_set_style_text_font(_cfg_server_val, &lv_font_montserrat_12, LV_PART_MAIN);
     lv_obj_set_style_text_color(_cfg_server_val, lv_color_hex(COL_MUTED), LV_PART_MAIN);
-    lv_obj_set_pos(_cfg_server_val, 4, 26);
+    lv_obj_set_pos(_cfg_server_val, 4, 22);
 
     lv_obj_t *sd_btn = make_btn(
-        sheet, 424, 52, COL_CYAN, 0, LV_SYMBOL_SD_CARD "  Import /sdcard/jot_token.txt",
+        sheet, 424, 48, COL_CYAN, 0, LV_SYMBOL_SD_CARD "  Import /sdcard/jot_token.txt",
         0x06101B, &lv_font_montserrat_16, import_sd_cb, this);
-    lv_obj_set_pos(sd_btn, 16, 274);
+    lv_obj_set_pos(sd_btn, 16, 294);
 
     _cfg_clear_btn = make_btn(
-        sheet, 424, 48, COL_UNDO_BG, COL_UNDO_FG, "Clear Stored Token",
+        sheet, 424, 46, COL_UNDO_BG, COL_UNDO_FG, "Clear Stored Token",
         COL_UNDO_FG, &lv_font_montserrat_16, cfg_clear_token_cb, this);
-    lv_obj_set_pos(_cfg_clear_btn, 16, 340);
+    lv_obj_set_pos(_cfg_clear_btn, 16, 350);
     _cfg_clear_label = lv_obj_get_child(_cfg_clear_btn, 0);
 
     refreshConfigSheet();
@@ -1257,6 +1342,22 @@ void Jot::refreshConfigSheet(void)
         }
         _suppress_switch_evt = false;
     }
+    if (_cfg_health_val != nullptr) {
+        uint32_t col = COL_MUTED;
+        const char *txt = "Not checked yet";
+        if (_snap->health_state == JOT_HEALTH_CHECKING) {
+            col = COL_AMBER;
+            txt = "Checking Tailnet + Minty...";
+        } else if (_snap->health_state == JOT_HEALTH_OK) {
+            col = COL_GREEN;
+            txt = _snap->health_detail[0] ? _snap->health_detail : _snap->health_summary;
+        } else if (_snap->health_state == JOT_HEALTH_ERROR) {
+            col = COL_ERR;
+            txt = _snap->health_detail[0] ? _snap->health_detail : _snap->health_summary;
+        }
+        lv_obj_set_style_text_color(_cfg_health_val, lv_color_hex(col), LV_PART_MAIN);
+        lv_label_set_text(_cfg_health_val, txt);
+    }
     if (_cfg_token_val != nullptr) {
         lv_label_set_text(_cfg_token_val, _snap->token_hint);
     }
@@ -1281,6 +1382,7 @@ void Jot::hideConfigSheet(void)
         _cfg_overlay = nullptr;
         _cfg_ts_switch = nullptr;
         _cfg_ts_val = nullptr;
+        _cfg_health_val = nullptr;
         _cfg_token_val = nullptr;
         _cfg_server_val = nullptr;
         _cfg_clear_btn = nullptr;
@@ -1304,15 +1406,29 @@ void Jot::showKeyboard(KbMode mode, const char *title, const char *initial, bool
     lv_obj_add_flag(_kb_overlay, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_clear_flag(_kb_overlay, LV_OBJ_FLAG_SCROLLABLE);
 
+    /* Top header with clear Back/Cancel and Save buttons */
+    lv_obj_t *back_btn = make_btn(
+        _kb_overlay, 92, 40, COL_BTN, COL_BORDER, LV_SYMBOL_LEFT " Back",
+        COL_TEXT, &lv_font_montserrat_16, kb_back_cb, this);
+    lv_obj_set_pos(back_btn, 16, 12);
+
     _kb_title = lv_label_create(_kb_overlay);
     lv_label_set_text(_kb_title, title);
-    lv_obj_set_style_text_font(_kb_title, &lv_font_montserrat_18, LV_PART_MAIN);
+    lv_obj_set_width(_kb_title, 240);
+    lv_label_set_long_mode(_kb_title, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_set_style_text_align(_kb_title, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
+    lv_obj_set_style_text_font(_kb_title, &lv_font_montserrat_16, LV_PART_MAIN);
     lv_obj_set_style_text_color(_kb_title, lv_color_hex(COL_TEXT), LV_PART_MAIN);
-    lv_obj_set_pos(_kb_title, 16, 16);
+    lv_obj_align(_kb_title, LV_ALIGN_TOP_MID, 0, 22);
+
+    lv_obj_t *done_btn = make_btn(
+        _kb_overlay, 92, 40, COL_CYAN, 0, "Save",
+        0x06101B, &lv_font_montserrat_16, kb_done_cb, this);
+    lv_obj_set_pos(done_btn, 372, 12);
 
     _kb_ta = lv_textarea_create(_kb_overlay);
-    lv_obj_set_size(_kb_ta, 448, multiline ? 132 : 58);
-    lv_obj_set_pos(_kb_ta, 16, 52);
+    lv_obj_set_size(_kb_ta, 448, multiline ? 112 : 56);
+    lv_obj_set_pos(_kb_ta, 16, 62);
     lv_textarea_set_one_line(_kb_ta, !multiline);
     lv_textarea_set_max_length(_kb_ta, multiline ? JOT_TEXT_MAX - 1 : JOT_TOKEN_MAX - 1);
     lv_textarea_set_text(_kb_ta, initial ? initial : "");
@@ -1322,8 +1438,9 @@ void Jot::showKeyboard(KbMode mode, const char *title, const char *initial, bool
     lv_obj_set_style_text_font(_kb_ta, multiline ? text_font_20() : &lv_font_montserrat_18, LV_PART_MAIN);
 
     _kb = lv_keyboard_create(_kb_overlay);
-    lv_obj_set_size(_kb, 480, 260);
-    lv_obj_set_pos(_kb, 0, 200);
+    lv_obj_set_size(_kb, 464, 250);
+    lv_obj_set_pos(_kb, 8, 186);
+    lv_obj_set_style_pad_all(_kb, 4, LV_PART_MAIN);
     configure_ascii_keyboard(_kb);
     lv_keyboard_set_textarea(_kb, _kb_ta);
     lv_obj_add_event_cb(_kb, kb_event_cb, LV_EVENT_ALL, this);
@@ -1332,11 +1449,13 @@ void Jot::showKeyboard(KbMode mode, const char *title, const char *initial, bool
 void Jot::hideKeyboard(void)
 {
     if (_kb_overlay != nullptr) {
-        lv_obj_del(_kb_overlay);
+        lv_obj_t *old = _kb_overlay;
         _kb_overlay = nullptr;
         _kb_title = nullptr;
         _kb_ta = nullptr;
         _kb = nullptr;
+        lv_obj_add_flag(old, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_delete_async(old);
     }
     _kb_mode = KbMode::None;
 }
@@ -1380,6 +1499,17 @@ void Jot::timer_cb(lv_timer_t *timer)
         self->_last_ts_poll_tick = now;
         self->updateTopStatus();
         self->refreshConfigSheet();
+
+        jot_net_status_t net = {};
+        jot_ts_get_net_status(&net);
+        if (net.wifi_connected && net.ts_state == JOT_TS_CONNECTED) {
+            if (!self->_auto_health_checked && self->_snap->state == JOT_STATE_IDLE) {
+                self->_auto_health_checked = true;
+                jot_backend_request_health_check();
+            }
+        } else {
+            self->_auto_health_checked = false;
+        }
     }
 }
 
@@ -1557,6 +1687,28 @@ void Jot::cfg_clear_token_cb(lv_event_t *e)
     self->_clear_armed = false;
     (void)jot_backend_clear_token();
     self->hideConfigSheet();
+}
+
+void Jot::check_health_cb(lv_event_t *e)
+{
+    (void)e;
+    jot_backend_request_health_check();
+}
+
+void Jot::kb_back_cb(lv_event_t *e)
+{
+    auto *self = static_cast<Jot *>(lv_event_get_user_data(e));
+    if (self != nullptr) {
+        self->hideKeyboard();
+    }
+}
+
+void Jot::kb_done_cb(lv_event_t *e)
+{
+    auto *self = static_cast<Jot *>(lv_event_get_user_data(e));
+    if (self != nullptr) {
+        self->submitKeyboard();
+    }
 }
 
 void Jot::kb_event_cb(lv_event_t *e)

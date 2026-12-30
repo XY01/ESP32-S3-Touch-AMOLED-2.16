@@ -6,14 +6,17 @@
 #include "jot_backend.h"
 
 #include <ctype.h>
+#include <stdatomic.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 
 #include "driver/usb_serial_jtag.h"
 #include "esp_err.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -24,6 +27,7 @@ static const char *TAG = "jot_serial";
 #define JOT_SERIAL_LINE_MAX 384
 
 static TaskHandle_t s_console_task = NULL;
+static atomic_bool s_health_task_active = false;
 
 static void jot_serial_write(const char *text)
 {
@@ -67,6 +71,84 @@ static void handle_token_status(void)
     }
 }
 
+static void jot_health_task(void *arg)
+{
+    (void)arg;
+    jot_health_t *h = (jot_health_t *)heap_caps_calloc(1, sizeof(jot_health_t),
+                                                       MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!h) {
+        h = (jot_health_t *)calloc(1, sizeof(jot_health_t));
+    }
+    if (!h) {
+        jot_serial_reply("Jot health error: out of memory\n");
+        atomic_store(&s_health_task_active, false);
+        vTaskDelete(NULL);
+        return;
+    }
+
+    char host[JOT_HOST_MAX] = {};
+    char fallback_ip[JOT_IP_MAX] = {};
+    uint16_t port = 0;
+    bool tok_set = false;
+    size_t tok_len = 0;
+    jot_backend_get_effective_server(host, sizeof(host), &port, fallback_ip, sizeof(fallback_ip));
+    (void)jot_backend_get_token_status(&tok_set, &tok_len);
+
+    jot_serial_reply("=== Jot Health Check ===\n");
+    jot_serial_reply("target: %s:%u (fallback=%s) token=%s (%u bytes)\n",
+                     host, (unsigned)port, fallback_ip, tok_set ? "set" : "not set", (unsigned)tok_len);
+
+    (void)jot_backend_run_health_check(h);
+
+    jot_serial_reply("wifi: connected=%d ip=%s\n",
+                     (int)h->wifi_connected, h->wifi_ip[0] ? h->wifi_ip : "-");
+    jot_serial_reply("tailscale: enabled=%d state=%s connected=%d vpn_ip=%s derp=%d wg_netif=%d peers=%d direct=%d\n",
+                     (int)h->ts_enabled, h->ts_label[0] ? h->ts_label : "-",
+                     (int)h->ts_connected, h->ts_vpn_ip[0] ? h->ts_vpn_ip : "-",
+                     (int)h->derp_connected, (int)h->wg_netif_up,
+                     h->peer_count, h->direct_peer_count);
+    jot_serial_reply("peer: found=%d by_name=%d ip=%s host=%s online=%d direct=%d ep=%s wg_idx=%d wg_up=%d\n",
+                     (int)h->peer_found, (int)h->resolved_by_name,
+                     h->peer_ip[0] ? h->peer_ip : "-",
+                     h->peer_hostname[0] ? h->peer_hostname : "-",
+                     (int)h->peer_online, (int)h->peer_direct_path,
+                     h->peer_endpoint[0] ? h->peer_endpoint : "-",
+                     h->wg_peer_index, (int)h->wg_session_up);
+    jot_serial_reply("wg_wait: ok=%d err=%s ms=%lu\n",
+                     (int)h->peer_ready_ok, esp_err_to_name(h->peer_ready_err),
+                     (unsigned long)h->peer_ready_ms);
+    jot_serial_reply("tcp_%u: ok=%d errno=%d ms=%lu\n",
+                     (unsigned)port, (int)h->tcp_ok, h->tcp_errno, (unsigned long)h->tcp_ms);
+    jot_serial_reply("tls_http: attempted=%d ok=%d last_err=%s mbedtls=-0x%x cert_flags=0x%x http=%d ms=%lu\n",
+                     (int)h->tls_attempted, (int)h->tls_ok,
+                     esp_err_to_name(h->tls_last_err),
+                     (unsigned)(h->tls_mbedtls_err < 0 ? -h->tls_mbedtls_err : h->tls_mbedtls_err),
+                     (unsigned)h->tls_cert_flags, h->http_status, (unsigned long)h->http_ms);
+    if (h->auth_checked) {
+        jot_serial_reply("auth: http=%d\n", h->auth_http_status);
+    }
+    jot_serial_reply("result: %s | %s | %s\n",
+                     h->ok ? "OK" : "FAIL", h->summary, h->detail);
+    jot_serial_reply("========================\n");
+
+    free(h);
+    atomic_store(&s_health_task_active, false);
+    vTaskDelete(NULL);
+}
+
+static void handle_health_check(void)
+{
+    bool expected = false;
+    if (!atomic_compare_exchange_strong(&s_health_task_active, &expected, true)) {
+        jot_serial_reply("Jot health check already running\n");
+        return;
+    }
+    if (xTaskCreate(jot_health_task, "jot_health", 10240, NULL, 3, NULL) != pdPASS) {
+        atomic_store(&s_health_task_active, false);
+        jot_serial_reply("Jot health error: task create failed\n");
+    }
+}
+
 static void process_line(char *line)
 {
     if (!line) {
@@ -96,6 +178,8 @@ static void process_line(char *line)
 
     if (strcasecmp(p, "jot_token_status") == 0) {
         handle_token_status();
+    } else if (strcasecmp(p, "jot_health") == 0) {
+        handle_health_check();
     } else if (strcasecmp(p, "jot_token") == 0) {
         if (*arg == '\0') {
             handle_token_status();
@@ -170,6 +254,6 @@ esp_err_t jot_serial_console_start(void)
         s_console_task = NULL;
         return ESP_ERR_NO_MEM;
     }
-    ESP_LOGI(TAG, "Jot serial token console ready (jot_token | jot_token_status)");
+    ESP_LOGI(TAG, "Jot serial console ready (jot_token | jot_token_status | jot_health)");
     return ESP_OK;
 }

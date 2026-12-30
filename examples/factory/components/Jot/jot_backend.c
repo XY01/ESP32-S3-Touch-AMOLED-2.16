@@ -75,6 +75,7 @@ typedef enum {
     CMD_UNDO_OUTCOME,
     CMD_KEEP_NOTE,
     CMD_IMPORT_SD,
+    CMD_HEALTH_CHECK,
     CMD_EXIT,
 } jot_cmd_type_t;
 
@@ -102,6 +103,7 @@ static atomic_uint s_elapsed_ms = 0;
 static atomic_uint s_audio_level = 0;
 static atomic_uint s_progress_pct = 0;
 static atomic_int s_progress_stage = JOT_PROGRESS_CONNECTING;
+static atomic_bool s_health_running = false;
 
 static void log_mem(const char *phase)
 {
@@ -320,39 +322,43 @@ static void load_config_defaults(jot_config_t *cfg)
     cfg->auto_ts = true;
 }
 
-static void load_config_from_nvs(void)
+static void read_config_nvs_into(jot_config_t *loaded)
 {
-    jot_config_t loaded;
-    load_config_defaults(&loaded);
-
+    load_config_defaults(loaded);
     nvs_handle_t h = 0;
     if (nvs_open(JOT_NVS_NAMESPACE, NVS_READONLY, &h) == ESP_OK) {
-        size_t len = sizeof(loaded.token);
-        if (nvs_get_str(h, JOT_NVS_KEY_TOKEN, loaded.token, &len) != ESP_OK) {
-            loaded.token[0] = '\0';
+        size_t len = sizeof(loaded->token);
+        if (nvs_get_str(h, JOT_NVS_KEY_TOKEN, loaded->token, &len) != ESP_OK) {
+            loaded->token[0] = '\0';
         }
-        len = sizeof(loaded.host);
-        if (nvs_get_str(h, JOT_NVS_KEY_HOST, loaded.host, &len) != ESP_OK || !loaded.host[0]) {
-            strlcpy(loaded.host, JOT_DEFAULT_HOST, sizeof(loaded.host));
+        len = sizeof(loaded->host);
+        if (nvs_get_str(h, JOT_NVS_KEY_HOST, loaded->host, &len) != ESP_OK || !loaded->host[0]) {
+            strlcpy(loaded->host, JOT_DEFAULT_HOST, sizeof(loaded->host));
         }
-        len = sizeof(loaded.fallback_ip);
-        if (nvs_get_str(h, JOT_NVS_KEY_IP, loaded.fallback_ip, &len) != ESP_OK || !loaded.fallback_ip[0]) {
-            strlcpy(loaded.fallback_ip, JOT_DEFAULT_IP, sizeof(loaded.fallback_ip));
+        len = sizeof(loaded->fallback_ip);
+        if (nvs_get_str(h, JOT_NVS_KEY_IP, loaded->fallback_ip, &len) != ESP_OK || !loaded->fallback_ip[0]) {
+            strlcpy(loaded->fallback_ip, JOT_DEFAULT_IP, sizeof(loaded->fallback_ip));
         }
         uint16_t port = JOT_DEFAULT_PORT;
         if (nvs_get_u16(h, JOT_NVS_KEY_PORT, &port) == ESP_OK && port > 0) {
-            loaded.port = port;
+            loaded->port = port;
         }
-        len = sizeof(loaded.device_id);
-        if (nvs_get_str(h, JOT_NVS_KEY_DEVICE_ID, loaded.device_id, &len) != ESP_OK || !loaded.device_id[0]) {
-            strlcpy(loaded.device_id, JOT_DEFAULT_DEVICE_ID, sizeof(loaded.device_id));
+        len = sizeof(loaded->device_id);
+        if (nvs_get_str(h, JOT_NVS_KEY_DEVICE_ID, loaded->device_id, &len) != ESP_OK || !loaded->device_id[0]) {
+            strlcpy(loaded->device_id, JOT_DEFAULT_DEVICE_ID, sizeof(loaded->device_id));
         }
         uint8_t auto_ts = 1;
         if (nvs_get_u8(h, JOT_NVS_KEY_AUTO_TS, &auto_ts) == ESP_OK) {
-            loaded.auto_ts = (auto_ts != 0);
+            loaded->auto_ts = (auto_ts != 0);
         }
         nvs_close(h);
     }
+}
+
+static void load_config_from_nvs(void)
+{
+    jot_config_t loaded;
+    read_config_nvs_into(&loaded);
 
     lock_state();
     s_cfg = loaded;
@@ -1075,6 +1081,11 @@ static void jot_worker_task(void *arg)
         case CMD_IMPORT_SD:
             (void)do_import_from_sd(false);
             break;
+        case CMD_HEALTH_CHECK: {
+            jot_health_t health;
+            (void)jot_backend_run_health_check(&health);
+            break;
+        }
         default:
             break;
         }
@@ -1445,4 +1456,78 @@ esp_err_t jot_backend_save_server(const char *host, uint16_t port, const char *f
     }
     mbedtls_platform_zeroize(&updated, sizeof(updated));
     return err;
+}
+
+void jot_backend_get_effective_server(
+    char *host, size_t host_size, uint16_t *port, char *fallback_ip, size_t ip_size)
+{
+    jot_config_t cfg;
+    if (s_snap != NULL && s_mutex != NULL) {
+        copy_cfg_snapshot(&cfg);
+    } else {
+        read_config_nvs_into(&cfg);
+    }
+    if (host && host_size > 0) {
+        strlcpy(host, cfg.host, host_size);
+    }
+    if (port) {
+        *port = cfg.port;
+    }
+    if (fallback_ip && ip_size > 0) {
+        strlcpy(fallback_ip, cfg.fallback_ip, ip_size);
+    }
+    mbedtls_platform_zeroize(&cfg, sizeof(cfg));
+}
+
+esp_err_t jot_backend_run_health_check(jot_health_t *out)
+{
+    if (!out) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    bool expected = false;
+    if (!atomic_compare_exchange_strong(&s_health_running, &expected, true)) {
+        memset(out, 0, sizeof(*out));
+        strlcpy(out->summary, "Checking...", sizeof(out->summary));
+        strlcpy(out->detail, "Health check already running", sizeof(out->detail));
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    if (s_snap != NULL && s_mutex != NULL) {
+        lock_state();
+        s_snap->health_state = JOT_HEALTH_CHECKING;
+        strlcpy(s_snap->health_summary, "Checking...", sizeof(s_snap->health_summary));
+        s_snap->health_detail[0] = '\0';
+        s_snap->health_rev++;
+        unlock_state();
+    }
+
+    jot_config_t cfg;
+    if (s_snap != NULL && s_mutex != NULL) {
+        copy_cfg_snapshot(&cfg);
+    } else {
+        read_config_nvs_into(&cfg);
+    }
+
+    esp_err_t err = jot_client_check_health(&cfg, &s_abort_op_req, out);
+    mbedtls_platform_zeroize(&cfg, sizeof(cfg));
+
+    if (s_snap != NULL && s_mutex != NULL) {
+        lock_state();
+        s_snap->health_state = out->ok ? JOT_HEALTH_OK : JOT_HEALTH_ERROR;
+        strlcpy(s_snap->health_summary, out->summary, sizeof(s_snap->health_summary));
+        strlcpy(s_snap->health_detail, out->detail, sizeof(s_snap->health_detail));
+        s_snap->health_rev++;
+        unlock_state();
+    }
+
+    atomic_store(&s_health_running, false);
+    return err;
+}
+
+void jot_backend_request_health_check(void)
+{
+    if (atomic_load(&s_health_running)) {
+        return;
+    }
+    enqueue_cmd(CMD_HEALTH_CHECK, 0);
 }

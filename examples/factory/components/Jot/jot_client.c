@@ -6,6 +6,8 @@
 #include "jot_client.h"
 
 #include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,9 +20,12 @@
 #include "esp_log.h"
 #include "esp_random.h"
 #include "esp_timer.h"
+#include "esp_tls.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "jot_ts_bridge.h"
+#include "lwip/inet.h"
+#include "lwip/sockets.h"
 #include "mbedtls/platform_util.h"
 
 static const char *TAG = "jot_client";
@@ -38,6 +43,14 @@ static const char *MEM_TAG = "jot_mem";
 #define JOT_ROUTE_MAX_WAIT_MS       30000
 #define JOT_MAX_WAV_BYTES           (25 * 1024 * 1024)
 
+typedef struct {
+    bool valid;
+    esp_err_t last_error;
+    int mbedtls_code;
+    int cert_flags;
+    int sock_errno;
+} jot_tls_err_info_t;
+
 struct jot_client {
     esp_http_client_handle_t http;
     char resolved_ip[JOT_IP_MAX];
@@ -45,7 +58,29 @@ struct jot_client {
     uint16_t active_port;
     uint32_t token_hash;
     bool connected_once;
+    jot_tls_err_info_t last_err;
 };
+
+static esp_err_t jot_http_event_cb(esp_http_client_event_t *evt)
+{
+    if (!evt || !evt->user_data) {
+        return ESP_OK;
+    }
+    jot_tls_err_info_t *info = (jot_tls_err_info_t *)evt->user_data;
+    if (evt->event_id == HTTP_EVENT_ERROR && evt->data) {
+        esp_tls_error_handle_t h = (esp_tls_error_handle_t)evt->data;
+        info->valid = true;
+        info->last_error = h->last_error;
+        info->mbedtls_code = h->esp_tls_error_code;
+        info->cert_flags = h->esp_tls_flags;
+        info->sock_errno = errno;
+        ESP_LOGW(TAG, "HTTP_EVENT_ERROR: last_err=0x%x(%s) tls_code=-0x%x cert_flags=0x%x errno=%d",
+                 (unsigned)info->last_error, esp_err_to_name(info->last_error),
+                 (unsigned)(info->mbedtls_code < 0 ? -info->mbedtls_code : info->mbedtls_code),
+                 (unsigned)info->cert_flags, info->sock_errno);
+    }
+    return ESP_OK;
+}
 
 static void *psram_malloc(size_t size)
 {
@@ -198,31 +233,377 @@ static void format_http_error(int status, const char *resp_body, char *out_err, 
     snprintf(out_err, out_err_size, "Server returned HTTP %d", status);
 }
 
-static void format_peer_error(esp_err_t err, char *out_err, size_t out_err_size)
+static void format_peer_error(const jot_config_t *cfg, esp_err_t err, char *out_err, size_t out_err_size)
 {
+    jot_net_status_t net = {};
+    jot_ts_get_net_status(&net);
+    jot_peer_diag_t diag = {};
+    if (cfg) {
+        (void)jot_ts_get_peer_diag(cfg->host, cfg->fallback_ip, &diag);
+    }
+
     switch (err) {
     case ESP_ERR_TIMEOUT:
-        set_error(out_err, out_err_size, "Cannot reach Minty over Tailscale");
+        if (diag.peer_found && !diag.peer_online) {
+            set_error(out_err, out_err_size, "WG handshake timed out (Minty offline)");
+        } else if (diag.peer_found && !diag.derp_connected && !diag.peer_direct_path) {
+            set_error(out_err, out_err_size, "WG handshake timed out (no DERP or direct path)");
+        } else if (diag.peer_found) {
+            snprintf(out_err, out_err_size, "WG handshake timed out (%s, wg=%d)",
+                     diag.peer_direct_path ? "direct" : "DERP", diag.wg_peer_index);
+        } else {
+            set_error(out_err, out_err_size, "WG handshake timed out reaching Minty");
+        }
         break;
     case ESP_ERR_NOT_FOUND:
-        set_error(out_err, out_err_size, "Minty peer address not found");
+        snprintf(out_err, out_err_size, "Minty missing from tailnet (%d peers)", diag.peer_count);
         break;
     case ESP_ERR_INVALID_STATE:
-    default: {
-        jot_net_status_t net = {};
-        jot_ts_get_net_status(&net);
+    default:
         if (!net.wifi_connected) {
             set_error(out_err, out_err_size, "Wi-Fi disconnected");
         } else if (net.ts_state == JOT_TS_NEEDS_LOGIN) {
             set_error(out_err, out_err_size, "Tailscale needs login in Settings");
         } else if (net.ts_state == JOT_TS_OFF) {
             set_error(out_err, out_err_size, "Tailscale VPN is off");
+        } else if (net.ts_state == JOT_TS_ERROR) {
+            snprintf(out_err, out_err_size, "Tailscale error (%s)",
+                     net.ts_label[0] ? net.ts_label : "check Settings");
         } else {
-            set_error(out_err, out_err_size, "Tailscale not ready yet");
+            snprintf(out_err, out_err_size, "Tailscale not ready (%s)",
+                     net.ts_label[0] ? net.ts_label : "connecting");
         }
         break;
     }
+}
+
+static void format_transport_error(
+    esp_err_t open_err,
+    const jot_tls_err_info_t *info,
+    uint16_t port,
+    char *out_err,
+    size_t out_err_size)
+{
+    if (info && info->valid) {
+        if (info->last_error == ESP_ERR_ESP_TLS_FAILED_CONNECT_TO_HOST) {
+            if (info->sock_errno == ECONNREFUSED) {
+                snprintf(out_err, out_err_size, "TCP %u refused by Minty", (unsigned)port);
+            } else if (info->sock_errno == EHOSTUNREACH || info->sock_errno == ENETUNREACH) {
+                snprintf(out_err, out_err_size, "TCP %u unreachable (errno %d)",
+                         (unsigned)port, info->sock_errno);
+            } else {
+                snprintf(out_err, out_err_size, "TCP %u connect failed (errno %d)",
+                         (unsigned)port, info->sock_errno);
+            }
+            return;
+        }
+        if (info->last_error == ESP_ERR_ESP_TLS_CONNECTION_TIMEOUT) {
+            snprintf(out_err, out_err_size, "TCP %u connect timed out", (unsigned)port);
+            return;
+        }
+        if (info->last_error == ESP_ERR_ESP_TLS_SERVER_HANDSHAKE_TIMEOUT) {
+            set_error(out_err, out_err_size, "TLS handshake timed out");
+            return;
+        }
+        if (info->last_error == ESP_ERR_ESP_TLS_TCP_CLOSED_FIN) {
+            snprintf(out_err, out_err_size, "TCP %u closed by Minty", (unsigned)port);
+            return;
+        }
+        if (info->cert_flags != 0) {
+            snprintf(out_err, out_err_size, "TLS cert verify failed (0x%x)",
+                     (unsigned)info->cert_flags);
+            return;
+        }
+        if (info->last_error == ESP_ERR_MBEDTLS_SSL_HANDSHAKE_FAILED ||
+                info->last_error == ESP_ERR_MBEDTLS_X509_CRT_PARSE_FAILED ||
+                info->mbedtls_code != 0) {
+            const int code = info->mbedtls_code < 0 ? -info->mbedtls_code : info->mbedtls_code;
+            snprintf(out_err, out_err_size, "TLS handshake failed (-0x%x)", (unsigned)code);
+            return;
+        }
+        if (info->last_error != ESP_OK) {
+            snprintf(out_err, out_err_size, "TLS error: %s", esp_err_to_name(info->last_error));
+            return;
+        }
     }
+    snprintf(out_err, out_err_size, "Minty connect failed (%s)", esp_err_to_name(open_err));
+}
+
+static bool probe_tcp_connect(const char *ip_str, uint16_t port, uint32_t timeout_ms, int *out_errno, uint32_t *out_ms)
+{
+    if (out_errno) {
+        *out_errno = 0;
+    }
+    if (out_ms) {
+        *out_ms = 0;
+    }
+    const int64_t t0 = esp_timer_get_time();
+    int sock = socket(AF_INET, SOCK_STREAM, IPPROTO_IP);
+    if (sock < 0) {
+        if (out_errno) {
+            *out_errno = errno;
+        }
+        return false;
+    }
+
+    int flags = fcntl(sock, F_GETFL, 0);
+    if (flags >= 0) {
+        (void)fcntl(sock, F_SETFL, flags | O_NONBLOCK);
+    }
+
+    struct sockaddr_in addr = {};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    if (inet_pton(AF_INET, ip_str, &addr.sin_addr) != 1) {
+        if (out_errno) {
+            *out_errno = EINVAL;
+        }
+        close(sock);
+        return false;
+    }
+
+    int rc = connect(sock, (struct sockaddr *)&addr, sizeof(addr));
+    int err = 0;
+    bool ok = false;
+    if (rc == 0) {
+        ok = true;
+    } else if (errno == EINPROGRESS) {
+        fd_set wfds;
+        FD_ZERO(&wfds);
+        FD_SET(sock, &wfds);
+        struct timeval tv = {
+            .tv_sec = (time_t)(timeout_ms / 1000),
+            .tv_usec = (suseconds_t)((timeout_ms % 1000) * 1000),
+        };
+        int sel = select(sock + 1, NULL, &wfds, NULL, &tv);
+        if (sel > 0) {
+            socklen_t len = sizeof(err);
+            if (getsockopt(sock, SOL_SOCKET, SO_ERROR, &err, &len) == 0 && err == 0) {
+                ok = true;
+            } else if (err == 0) {
+                err = ECONNRESET;
+            }
+        } else if (sel == 0) {
+            err = ETIMEDOUT;
+        } else {
+            err = errno;
+        }
+    } else {
+        err = errno;
+    }
+
+    close(sock);
+    if (out_ms) {
+        *out_ms = (uint32_t)((esp_timer_get_time() - t0) / 1000LL);
+    }
+    if (out_errno) {
+        *out_errno = ok ? 0 : err;
+    }
+    return ok;
+}
+
+esp_err_t jot_client_check_health(
+    const jot_config_t *cfg,
+    const volatile bool *abort_flag,
+    jot_health_t *out)
+{
+    if (!out) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    memset(out, 0, sizeof(*out));
+    out->wg_peer_index = -1;
+    if (!cfg || !cfg->host[0] || cfg->port == 0) {
+        strlcpy(out->summary, "Bad config", sizeof(out->summary));
+        strlcpy(out->detail, "Server host/port missing", sizeof(out->detail));
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    jot_net_status_t net = {};
+    jot_ts_get_net_status(&net);
+    out->wifi_connected = net.wifi_connected;
+    jot_ts_get_wifi_ip(out->wifi_ip, sizeof(out->wifi_ip));
+    out->ts_enabled = net.ts_enabled;
+    out->ts_state = (int)net.ts_state;
+    strlcpy(out->ts_label, net.ts_label, sizeof(out->ts_label));
+
+    if (!net.wifi_connected) {
+        strlcpy(out->summary, "No Wi-Fi", sizeof(out->summary));
+        strlcpy(out->detail, "Wi-Fi disconnected", sizeof(out->detail));
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    jot_peer_diag_t diag = {};
+    (void)jot_ts_get_peer_diag(cfg->host, cfg->fallback_ip, &diag);
+    out->ts_connected = diag.ts_connected;
+    out->derp_connected = diag.derp_connected;
+    out->wg_netif_up = diag.wg_netif_up;
+    strlcpy(out->ts_vpn_ip, diag.vpn_ip_str, sizeof(out->ts_vpn_ip));
+    out->peer_count = diag.peer_count;
+    out->direct_peer_count = diag.direct_peer_count;
+    out->peer_found = diag.peer_found;
+    out->resolved_by_name = diag.resolved_by_name;
+    strlcpy(out->peer_ip, diag.peer_ip_str, sizeof(out->peer_ip));
+    strlcpy(out->peer_hostname, diag.peer_hostname, sizeof(out->peer_hostname));
+    out->peer_online = diag.peer_online;
+    out->peer_direct_path = diag.peer_direct_path;
+    strlcpy(out->peer_endpoint, diag.peer_endpoint, sizeof(out->peer_endpoint));
+    out->wg_peer_index = diag.wg_peer_index;
+    out->wg_session_up = diag.wg_session_up;
+
+    if (!diag.ts_connected) {
+        snprintf(out->summary, sizeof(out->summary), "TS: %s",
+                 net.ts_label[0] ? net.ts_label : "Off");
+        format_peer_error(cfg, ESP_ERR_INVALID_STATE, out->detail, sizeof(out->detail));
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    char ip_str[JOT_IP_MAX] = {};
+    const int64_t wg_t0 = esp_timer_get_time();
+    out->peer_ready_err = jot_ts_ensure_peer_ready(
+        cfg->host, cfg->fallback_ip, 12000, abort_flag, ip_str, sizeof(ip_str));
+    out->peer_ready_ms = (uint32_t)((esp_timer_get_time() - wg_t0) / 1000LL);
+
+    /* Refresh peer diagnostics after handshake attempt. */
+    (void)jot_ts_get_peer_diag(cfg->host, cfg->fallback_ip, &diag);
+    out->derp_connected = diag.derp_connected;
+    out->peer_found = diag.peer_found;
+    out->resolved_by_name = diag.resolved_by_name;
+    strlcpy(out->peer_ip, diag.peer_ip_str[0] ? diag.peer_ip_str : ip_str, sizeof(out->peer_ip));
+    strlcpy(out->peer_hostname, diag.peer_hostname, sizeof(out->peer_hostname));
+    out->peer_online = diag.peer_online;
+    out->peer_direct_path = diag.peer_direct_path;
+    strlcpy(out->peer_endpoint, diag.peer_endpoint, sizeof(out->peer_endpoint));
+    out->wg_peer_index = diag.wg_peer_index;
+    out->wg_session_up = diag.wg_session_up;
+
+    if (out->peer_ready_err != ESP_OK) {
+        if (out->peer_ready_err == ESP_ERR_NOT_FOUND) {
+            strlcpy(out->summary, "Peer missing", sizeof(out->summary));
+        } else {
+            strlcpy(out->summary, "WG timeout", sizeof(out->summary));
+        }
+        format_peer_error(cfg, out->peer_ready_err, out->detail, sizeof(out->detail));
+        return out->peer_ready_err;
+    }
+    out->peer_ready_ok = true;
+
+    const char *target_ip = ip_str[0] ? ip_str : out->peer_ip;
+    out->tcp_ok = probe_tcp_connect(target_ip, cfg->port, 5000, &out->tcp_errno, &out->tcp_ms);
+    if (!out->tcp_ok) {
+        snprintf(out->summary, sizeof(out->summary), "TCP %u fail", (unsigned)cfg->port);
+        if (out->tcp_errno == ECONNREFUSED) {
+            snprintf(out->detail, sizeof(out->detail), "TCP %u refused by Minty", (unsigned)cfg->port);
+        } else if (out->tcp_errno == ETIMEDOUT) {
+            snprintf(out->detail, sizeof(out->detail), "TCP %u connect timed out", (unsigned)cfg->port);
+        } else {
+            snprintf(out->detail, sizeof(out->detail), "TCP %u failed (errno %d)",
+                     (unsigned)cfg->port, out->tcp_errno);
+        }
+        return ESP_FAIL;
+    }
+
+    jot_tls_err_info_t err_info = {};
+    out->tls_attempted = true;
+    const int64_t http_t0 = esp_timer_get_time();
+
+    esp_http_client_config_t http_cfg = {
+        .host = target_ip,
+        .port = (int)cfg->port,
+        .path = "/api/health",
+        .transport_type = HTTP_TRANSPORT_OVER_SSL,
+        .tls_version = ESP_HTTP_CLIENT_TLS_VER_TLS_1_2,
+        .timeout_ms = 10000,
+        .disable_auto_redirect = true,
+        .max_authorization_retries = -1,
+        .buffer_size = 2048,
+        .buffer_size_tx = 1024,
+        .skip_cert_common_name_check = false,
+        .common_name = cfg->host,
+        .crt_bundle_attach = esp_crt_bundle_attach,
+        .event_handler = jot_http_event_cb,
+        .user_data = &err_info,
+    };
+
+    esp_http_client_handle_t http = esp_http_client_init(&http_cfg);
+    if (!http) {
+        strlcpy(out->summary, "No memory", sizeof(out->summary));
+        strlcpy(out->detail, "HTTP client init failed", sizeof(out->detail));
+        return ESP_ERR_NO_MEM;
+    }
+
+    char host_hdr[JOT_HOST_MAX + 12];
+    if (cfg->port == 443) {
+        snprintf(host_hdr, sizeof(host_hdr), "%s", cfg->host);
+    } else {
+        snprintf(host_hdr, sizeof(host_hdr), "%s:%u", cfg->host, (unsigned)cfg->port);
+    }
+    (void)esp_http_client_set_header(http, "Host", host_hdr);
+    (void)esp_http_client_set_method(http, HTTP_METHOD_GET);
+
+    esp_err_t herr = esp_http_client_open(http, 0);
+    if (herr != ESP_OK) {
+        out->http_ms = (uint32_t)((esp_timer_get_time() - http_t0) / 1000LL);
+        out->tls_last_err = err_info.last_error;
+        out->tls_mbedtls_err = err_info.mbedtls_code;
+        out->tls_cert_flags = err_info.cert_flags;
+        esp_http_client_cleanup(http);
+        strlcpy(out->summary, err_info.cert_flags ? "TLS cert fail" : "TLS failed", sizeof(out->summary));
+        format_transport_error(herr, &err_info, cfg->port, out->detail, sizeof(out->detail));
+        return herr;
+    }
+
+    out->tls_ok = true;
+    int64_t clen = esp_http_client_fetch_headers(http);
+    out->http_status = esp_http_client_get_status_code(http);
+    char body[128] = {};
+    if (clen >= 0) {
+        int r = esp_http_client_read(http, body, sizeof(body) - 1);
+        if (r > 0) {
+            body[r] = '\0';
+        }
+    }
+    out->http_ms = (uint32_t)((esp_timer_get_time() - http_t0) / 1000LL);
+
+    if (out->http_status == 200 && cfg->token[0]) {
+        /* Check token auth on /api/notes without logging token or response body. */
+        out->auth_checked = true;
+        (void)esp_http_client_close(http);
+        const size_t auth_len = 7 + strlen(cfg->token) + 1;
+        char *auth_hdr = (char *)psram_malloc(auth_len);
+        if (auth_hdr) {
+            snprintf(auth_hdr, auth_len, "Bearer %s", cfg->token);
+            (void)esp_http_client_set_url(http, "/api/notes");
+            (void)esp_http_client_set_header(http, "Authorization", auth_hdr);
+            mbedtls_platform_zeroize(auth_hdr, auth_len);
+            free(auth_hdr);
+            if (esp_http_client_open(http, 0) == ESP_OK) {
+                (void)esp_http_client_fetch_headers(http);
+                out->auth_http_status = esp_http_client_get_status_code(http);
+            }
+        }
+    }
+
+    esp_http_client_cleanup(http);
+
+    if (out->http_status != 200) {
+        snprintf(out->summary, sizeof(out->summary), "HTTP %d", out->http_status);
+        format_http_error(out->http_status, body, out->detail, sizeof(out->detail));
+        return ESP_FAIL;
+    }
+
+    if (out->auth_checked && (out->auth_http_status == 401 || out->auth_http_status == 403)) {
+        snprintf(out->summary, sizeof(out->summary), "Auth %d", out->auth_http_status);
+        snprintf(out->detail, sizeof(out->detail),
+                 "Minty reachable, but token rejected (HTTP %d)", out->auth_http_status);
+        return ESP_FAIL;
+    }
+
+    out->ok = true;
+    snprintf(out->summary, sizeof(out->summary), "Ready (%lums)", (unsigned long)out->http_ms);
+    snprintf(out->detail, sizeof(out->detail), "Minty OK via %s (%s, tcp=%lums, tls+http=%lums)",
+             target_ip, out->peer_direct_path ? "direct" : "DERP",
+             (unsigned long)out->tcp_ms, (unsigned long)out->http_ms);
+    return ESP_OK;
 }
 
 jot_client_t *jot_client_create(void)
@@ -294,12 +675,13 @@ static esp_err_t ensure_http_handle(
         return ESP_ERR_INVALID_STATE;
     }
     if (peer_err != ESP_OK) {
-        format_peer_error(peer_err, out_err, out_err_size);
+        format_peer_error(cfg, peer_err, out_err, out_err_size);
         return peer_err;
     }
 
     log_mem_watermark("pre_tls");
 
+    memset(&client->last_err, 0, sizeof(client->last_err));
     esp_http_client_config_t http_cfg = {
         .host = ip_str,
         .port = (int)cfg->port,
@@ -314,6 +696,8 @@ static esp_err_t ensure_http_handle(
         .skip_cert_common_name_check = false,
         .common_name = cfg->host,
         .crt_bundle_attach = esp_crt_bundle_attach,
+        .event_handler = jot_http_event_cb,
+        .user_data = &client->last_err,
         .keep_alive_enable = true,
         .keep_alive_idle = 15,
         .keep_alive_interval = 5,
@@ -456,15 +840,17 @@ static esp_err_t execute_simple_request(
             return err;
         }
 
+        memset(&client->last_err, 0, sizeof(client->last_err));
         err = esp_http_client_open(http, (int)body_len);
         if (err != ESP_OK) {
+            jot_tls_err_info_t err_copy = client->last_err;
             ESP_LOGW(TAG, "http open failed (%s) on %s (attempt=%d reused=%d)",
                      esp_err_to_name(err), path, attempt + 1, (int)was_reused);
             jot_client_close(client);
             if (attempt == 0 && was_reused) {
                 continue;
             }
-            set_error(out_err, out_err_size, "TLS connection to Minty failed");
+            format_transport_error(err, &err_copy, cfg->port, out_err, out_err_size);
             return err;
         }
 
@@ -678,15 +1064,17 @@ esp_err_t jot_client_transcribe_wav(
             progress_cb(JOT_PROGRESS_UPLOADING, 0, progress_ctx);
         }
 
+        memset(&client->last_err, 0, sizeof(client->last_err));
         err = esp_http_client_open(http, total_len);
         if (err != ESP_OK) {
+            jot_tls_err_info_t err_copy = client->last_err;
             ESP_LOGW(TAG, "Upload open failed (%s), attempt=%d reused=%d",
                      esp_err_to_name(err), attempt + 1, (int)was_reused);
             jot_client_close(client);
             if (attempt == 0 && was_reused) {
                 continue;
             }
-            set_error(out_error, out_error_size, "TLS connection to Minty failed");
+            format_transport_error(err, &err_copy, cfg->port, out_error, out_error_size);
             goto cleanup;
         }
 

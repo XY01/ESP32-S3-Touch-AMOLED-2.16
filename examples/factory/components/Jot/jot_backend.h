@@ -28,6 +28,13 @@ typedef enum {
     JOT_STATE_ROUTED,
 } jot_state_t;
 
+typedef enum {
+    JOT_HEALTH_UNKNOWN = 0,
+    JOT_HEALTH_CHECKING,
+    JOT_HEALTH_OK,
+    JOT_HEALTH_ERROR,
+} jot_health_state_t;
+
 typedef struct {
     jot_state_t state;
     uint32_t state_rev;
@@ -43,6 +50,11 @@ typedef struct {
     uint16_t port;
     char device_id[JOT_DEVICE_ID_MAX];
     bool auto_ts;
+
+    jot_health_state_t health_state;
+    uint32_t health_rev;
+    char health_summary[64];
+    char health_detail[JOT_ERR_MSG_MAX];
 
     bool keep_note_pending;
     bool refresh_pending;
@@ -83,6 +95,9 @@ esp_err_t jot_backend_clear_token(void);
 esp_err_t jot_backend_get_token_status(bool *out_set, size_t *out_len);
 esp_err_t jot_backend_set_token_only(const char *raw_token, size_t *out_len);
 esp_err_t jot_backend_save_server(const char *host, uint16_t port, const char *fallback_ip);
+void jot_backend_request_health_check(void);
+esp_err_t jot_backend_run_health_check(jot_health_t *out);
+void jot_backend_get_effective_server(char *host, size_t host_size, uint16_t *port, char *fallback_ip, size_t ip_size);
 
 esp_err_t jot_serial_console_start(void);
 

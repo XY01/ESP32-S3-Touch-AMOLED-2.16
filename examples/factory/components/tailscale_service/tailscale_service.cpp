@@ -484,6 +484,108 @@ public:
         return ESP_OK;
     }
 
+    static void format_endpoint(uint32_t ip_hbo, uint16_t port, char *out, size_t out_size)
+    {
+        if (out == nullptr || out_size == 0) {
+            return;
+        }
+        if (ip_hbo == 0 || port == 0) {
+            out[0] = '\0';
+            return;
+        }
+        snprintf(out, out_size, "%lu.%lu.%lu.%lu:%u",
+                 static_cast<unsigned long>((ip_hbo >> 24) & 0xFFu),
+                 static_cast<unsigned long>((ip_hbo >> 16) & 0xFFu),
+                 static_cast<unsigned long>((ip_hbo >> 8) & 0xFFu),
+                 static_cast<unsigned long>(ip_hbo & 0xFFu),
+                 static_cast<unsigned>(port));
+    }
+
+    static int find_peer_slot_locked(microlink_t *ml, const char *hostname, const char *fallback_ip, bool *out_by_name)
+    {
+        if (out_by_name != nullptr) {
+            *out_by_name = false;
+        }
+        if (ml == nullptr) {
+            return -1;
+        }
+        uint32_t target_ip = 0;
+        if (hostname != nullptr && hostname[0] != '\0') {
+            target_ip = microlink_resolve(ml, hostname);
+            if (target_ip != 0 && out_by_name != nullptr) {
+                *out_by_name = true;
+            }
+        }
+        if (target_ip == 0 && fallback_ip != nullptr && fallback_ip[0] != '\0') {
+            target_ip = microlink_parse_ip(fallback_ip);
+        }
+        if (target_ip == 0) {
+            return -1;
+        }
+        for (int i = 0; i < ml->peer_count && i < ML_MAX_PEERS; ++i) {
+            const ml_peer_t *p = &ml->peers[i];
+            if (p->active && p->vpn_ip == target_ip) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    esp_err_t get_peer_diagnostics(
+        const char *hostname,
+        const char *fallback_ip,
+        PeerDiagnostics &out)
+    {
+        out = {};
+        if (!initialized_.load() || ml_mutex_ == nullptr) {
+            return ESP_ERR_INVALID_STATE;
+        }
+        xSemaphoreTake(ml_mutex_, portMAX_DELAY);
+        microlink_t *ml = ml_;
+        if (ml != nullptr) {
+            out.ts_connected = microlink_is_connected(ml);
+            out.derp_connected = ml->derp.connected;
+            out.wg_netif_up = (ml->wg_netif != nullptr);
+            out.vpn_ip = microlink_get_vpn_ip(ml);
+            if (out.vpn_ip != 0) {
+                microlink_ip_to_str(out.vpn_ip, out.vpn_ip_str);
+            }
+            out.peer_count = ml->peer_count;
+            int direct = 0;
+            for (int i = 0; i < ml->peer_count && i < ML_MAX_PEERS; ++i) {
+                if (ml->peers[i].active && ml->peers[i].has_direct_path) {
+                    ++direct;
+                }
+            }
+            out.direct_peer_count = direct;
+
+            bool by_name = false;
+            const int idx = find_peer_slot_locked(ml, hostname, fallback_ip, &by_name);
+            if (idx >= 0) {
+                const ml_peer_t *p = &ml->peers[idx];
+                out.peer_found = true;
+                out.resolved_by_name = by_name;
+                out.peer_ip = p->vpn_ip;
+                microlink_ip_to_str(p->vpn_ip, out.peer_ip_str);
+                strlcpy(out.peer_hostname, p->hostname, sizeof(out.peer_hostname));
+                out.peer_online = p->online;
+                out.peer_direct_path = p->has_direct_path;
+                format_endpoint(p->best_ip, p->best_port, out.peer_endpoint, sizeof(out.peer_endpoint));
+                out.wg_peer_index = p->wg_peer_index;
+                out.wg_session_up = ml_wg_mgr_peer_is_up(ml, p->vpn_ip);
+                if (p->last_hs_kick_ms != 0) {
+                    const uint64_t now_ms = ml_get_time_ms();
+                    out.has_last_hs_kick = true;
+                    out.last_hs_kick_age_ms = (now_ms >= p->last_hs_kick_ms)
+                                                  ? static_cast<uint32_t>(now_ms - p->last_hs_kick_ms)
+                                                  : 0;
+                }
+            }
+        }
+        xSemaphoreGive(ml_mutex_);
+        return out.ts_connected ? ESP_OK : ESP_ERR_INVALID_STATE;
+    }
+
     esp_err_t ensure_peer_ready(
         const char *hostname,
         const char *fallback_ip,
@@ -511,21 +613,33 @@ public:
             }
 
             bool connected = false;
+            bool peer_found = false;
             bool peer_up = false;
+            bool peer_online = false;
+            bool peer_direct = false;
+            bool derp_up = false;
+            int peer_count = 0;
+            int wg_idx = -1;
             uint32_t peer_ip = 0;
+            char ep[24] = {};
             const uint32_t elapsed_ms = pdTICKS_TO_MS(xTaskGetTickCount() - start_tick);
 
             xSemaphoreTake(ml_mutex_, portMAX_DELAY);
             microlink_t *ml = ml_;
             if (ml != nullptr && microlink_is_connected(ml)) {
                 connected = true;
-                if (hostname != nullptr && hostname[0] != '\0') {
-                    peer_ip = microlink_resolve(ml, hostname);
-                }
-                if (peer_ip == 0 && fallback_ip != nullptr && fallback_ip[0] != '\0') {
-                    peer_ip = microlink_parse_ip(fallback_ip);
-                }
-                if (peer_ip != 0) {
+                derp_up = ml->derp.connected;
+                peer_count = ml->peer_count;
+                bool by_name = false;
+                const int idx = find_peer_slot_locked(ml, hostname, fallback_ip, &by_name);
+                if (idx >= 0) {
+                    const ml_peer_t *p = &ml->peers[idx];
+                    peer_found = true;
+                    peer_ip = p->vpn_ip;
+                    peer_online = p->online;
+                    peer_direct = p->has_direct_path;
+                    wg_idx = p->wg_peer_index;
+                    format_endpoint(p->best_ip, p->best_port, ep, sizeof(ep));
                     peer_up = ml_wg_mgr_peer_is_up(ml, peer_ip);
                     if (!peer_up && (!triggered_once || elapsed_ms >= next_handshake_ms)) {
                         esp_err_t hs_err = ml_wg_mgr_post_request(
@@ -544,20 +658,37 @@ public:
             if (!connected) {
                 return ESP_ERR_INVALID_STATE;
             }
-            if (peer_ip == 0) {
+            if (!peer_found || peer_ip == 0) {
+                ESP_LOGW(TAG, "Peer %s (fallback=%s) not in peer table (peer_count=%d)",
+                         hostname ? hostname : "",
+                         fallback_ip ? fallback_ip : "",
+                         peer_count);
                 return ESP_ERR_NOT_FOUND;
             }
             if (peer_up) {
                 microlink_ip_to_str(peer_ip, out_ip_str);
-                ESP_LOGI(TAG, "Peer %s ready (%s) in %lu ms",
+                ESP_LOGI(TAG, "Peer %s ready (%s) in %lu ms (direct=%d ep=%s derp=%d)",
                          hostname && hostname[0] ? hostname : out_ip_str,
-                         out_ip_str, static_cast<unsigned long>(elapsed_ms));
+                         out_ip_str, static_cast<unsigned long>(elapsed_ms),
+                         static_cast<int>(peer_direct), ep[0] ? ep : "none",
+                         static_cast<int>(derp_up));
                 return ESP_OK;
             }
             if ((xTaskGetTickCount() - start_tick) >= timeout_ticks) {
-                ESP_LOGW(TAG, "Peer %s WireGuard handshake timed out after %lu ms",
-                         hostname && hostname[0] ? hostname : fallback_ip,
-                         static_cast<unsigned long>(elapsed_ms));
+                char ip_buf[16] = {};
+                microlink_ip_to_str(peer_ip, ip_buf);
+                ESP_LOGW(TAG,
+                         "Peer %s (%s) WG handshake timed out after %lu ms "
+                         "(online=%d direct=%d ep=%s wg_idx=%d derp=%d peers=%d)",
+                         hostname && hostname[0] ? hostname : ip_buf,
+                         ip_buf,
+                         static_cast<unsigned long>(elapsed_ms),
+                         static_cast<int>(peer_online),
+                         static_cast<int>(peer_direct),
+                         ep[0] ? ep : "none",
+                         wg_idx,
+                         static_cast<int>(derp_up),
+                         peer_count);
                 return ESP_ERR_TIMEOUT;
             }
 
@@ -1078,6 +1209,14 @@ esp_err_t ensure_peer_ready(
 {
     return service().ensure_peer_ready(
         hostname, fallback_ip, timeout_ms, abort_flag, out_ip_str, out_ip_str_size);
+}
+
+esp_err_t get_peer_diagnostics(
+    const char *hostname,
+    const char *fallback_ip,
+    PeerDiagnostics &out)
+{
+    return service().get_peer_diagnostics(hostname, fallback_ip, out);
 }
 
 const char *state_label(State state)

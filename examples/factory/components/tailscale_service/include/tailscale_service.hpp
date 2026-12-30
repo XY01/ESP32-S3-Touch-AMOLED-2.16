@@ -112,6 +112,37 @@ esp_err_t ensure_peer_ready(
     char *out_ip_str,
     size_t out_ip_str_size);
 
+struct PeerDiagnostics {
+    bool ts_connected = false;
+    bool derp_connected = false;
+    bool wg_netif_up = false;
+    uint32_t vpn_ip = 0;
+    char vpn_ip_str[16] = {};
+    int peer_count = 0;
+    int direct_peer_count = 0;
+    bool peer_found = false;
+    bool resolved_by_name = false;
+    uint32_t peer_ip = 0;
+    char peer_ip_str[16] = {};
+    char peer_hostname[64] = {};
+    bool peer_online = false;
+    bool peer_direct_path = false;
+    char peer_endpoint[24] = {};
+    int wg_peer_index = -1;
+    bool wg_session_up = false;
+    uint32_t last_hs_kick_age_ms = 0;
+    bool has_last_hs_kick = false;
+};
+
+/**
+ * Snapshot MicroLink peer table and WireGuard session state for diagnostics.
+ * Never logs or exposes any auth keys or tokens.
+ */
+esp_err_t get_peer_diagnostics(
+    const char *hostname,
+    const char *fallback_ip,
+    PeerDiagnostics &out);
+
 /** Short human-readable label for a State value. */
 const char *state_label(State state);
 

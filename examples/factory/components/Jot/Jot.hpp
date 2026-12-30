@@ -63,11 +63,14 @@ private:
     lv_obj_t *_stage_label = nullptr;
     lv_obj_t *_progress_bar = nullptr;
     lv_obj_t *_stage_elapsed_label = nullptr;
+    lv_obj_t *_idle_health_dot = nullptr;
+    lv_obj_t *_idle_health_label = nullptr;
 
     /* Config sheet overlay */
     lv_obj_t *_cfg_overlay = nullptr;
     lv_obj_t *_cfg_ts_switch = nullptr;
     lv_obj_t *_cfg_ts_val = nullptr;
+    lv_obj_t *_cfg_health_val = nullptr;
     lv_obj_t *_cfg_token_val = nullptr;
     lv_obj_t *_cfg_server_val = nullptr;
     lv_obj_t *_cfg_clear_btn = nullptr;
@@ -94,6 +97,7 @@ private:
     uint32_t _last_wave_tick = 0;
     uint32_t _last_ts_poll_tick = 0;
     bool _suppress_switch_evt = false;
+    bool _auto_health_checked = false;
 
     void createUi(void);
     void destroyUi(void);
@@ -141,6 +145,9 @@ private:
     static void cfg_ts_switch_cb(lv_event_t *e);
     static void cfg_close_cb(lv_event_t *e);
     static void cfg_clear_token_cb(lv_event_t *e);
+    static void check_health_cb(lv_event_t *e);
+    static void kb_back_cb(lv_event_t *e);
+    static void kb_done_cb(lv_event_t *e);
     static void kb_event_cb(lv_event_t *e);
 };
 
