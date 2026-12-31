@@ -132,6 +132,7 @@ static atomic_uint s_audio_level = 0;
 static atomic_uint s_progress_pct = 0;
 static atomic_int s_progress_stage = JOT_PROGRESS_CONNECTING;
 static atomic_bool s_health_running = false;
+static atomic_bool s_jot_active = false;
 
 static jot_bot_snapshot_t *s_bot_snap = NULL;
 static jot_bot_message_t *s_bot_msgs = NULL;
@@ -2423,6 +2424,7 @@ esp_err_t jot_backend_start(void)
         return ESP_ERR_NO_MEM;
     }
 
+    atomic_store(&s_jot_active, true);
     enqueue_cmd(CMD_AUTO_INIT, 0);
     return ESP_OK;
 }
@@ -2446,6 +2448,7 @@ void jot_backend_pause(void)
 
 void jot_backend_stop(void)
 {
+    atomic_store(&s_jot_active, false);
     if (s_worker_task) {
         s_cancel_record_req = true;
         s_abort_op_req = true;
@@ -3074,4 +3077,24 @@ void jot_backend_bot_back_to_review(void)
         set_bot_composer_locked(JOT_BOT_UI_REVIEW);
     }
     unlock_state();
+}
+
+bool jot_backend_is_active(void)
+{
+    return atomic_load(&s_jot_active);
+}
+
+esp_err_t jot_backend_get_stt_config(jot_config_t *out_cfg)
+{
+    if (!out_cfg) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (atomic_load(&s_jot_active) && s_mutex != NULL) {
+        lock_state();
+        *out_cfg = s_cfg;
+        unlock_state();
+        return ESP_OK;
+    }
+    read_config_nvs_into(out_cfg);
+    return ESP_OK;
 }

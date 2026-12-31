@@ -172,6 +172,18 @@ void jot_backend_request_health_check(void);
 esp_err_t jot_backend_run_health_check(jot_health_t *out);
 void jot_backend_get_effective_server(char *host, size_t host_size, uint16_t *port, char *fallback_ip, size_t ip_size);
 
+/**
+ * @brief Read-only snapshot of Jot's STT server configuration (host/ip/port/token).
+ *
+ * Safe to call even when the Jot app is closed. Reads NVS "jot" in READONLY
+ * mode when Jot is inactive; caller must zeroize out_cfg with
+ * mbedtls_platform_zeroize() after use.
+ */
+esp_err_t jot_backend_get_stt_config(jot_config_t *out_cfg);
+
+/** @brief Return true while the Jot app backend is active/open. */
+bool jot_backend_is_active(void);
+
 void jot_backend_bot_open(void);
 void jot_backend_bot_close(void);
 void jot_backend_bot_get_snapshot(jot_bot_snapshot_t *out);
@@ -191,7 +203,10 @@ void jot_backend_bot_send_option(const char *question_id, const char *option_tex
 void jot_backend_bot_discard_draft(void);
 void jot_backend_bot_back_to_review(void);
 
+typedef bool (*jot_serial_line_cb_t)(const char *cmd, const char *arg, void (*reply_fn)(const char *));
+
 esp_err_t jot_serial_console_start(void);
+void jot_serial_register_handler(jot_serial_line_cb_t cb);
 
 #ifdef __cplusplus
 }

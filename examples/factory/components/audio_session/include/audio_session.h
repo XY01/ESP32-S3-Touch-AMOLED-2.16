@@ -56,6 +56,7 @@ typedef enum {
     AUDIO_OWNER_SPEC_ANALYZER,
     AUDIO_OWNER_VOICE_RECORDER,
     AUDIO_OWNER_JOT,
+    AUDIO_OWNER_ORCA,
     AUDIO_OWNER_DIAGNOSTICS,
     AUDIO_OWNER_MAX,
 } audio_owner_t;
@@ -245,6 +246,16 @@ esp_err_t session_i2s_write(void *audio_buffer, size_t len, size_t *bytes_writte
  *      - Others: Fail
  */
 esp_err_t session_codec_init(void);
+
+/**
+ * @brief Play a brief synthesized 2-tone ascending chime on the ES8311 DAC.
+ *
+ * Non-blocking check on audio session ownership: returns ESP_ERR_INVALID_STATE
+ * immediately if another component holds the codec so recording/playback is
+ * never interrupted. Uses a small internal synthesis buffer and zero flash
+ * assets. Closes the codec and releases AUDIO_OWNER_ORCA when finished.
+ */
+esp_err_t audio_session_play_chime(void);
 
 #ifdef __cplusplus
 }

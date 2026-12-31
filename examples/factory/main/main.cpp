@@ -27,6 +27,9 @@
 #include "Jot.hpp"
 #include "jot_backend.h"
 #include "Motion.hpp"
+#include "Orca.hpp"
+#include "orca_backend.h"
+#include "orca_notify.h"
 #include "Settings.hpp"
 #include "SpecAnalyzer.hpp"
 #include "VoiceRecorder.hpp"
@@ -57,6 +60,22 @@ constexpr uint32_t BROOKESIA_LVGL_TASK_STACK_SIZE = 16 * 1024;
 // when Tailscale is connected.
 constexpr uint16_t BROOKESIA_LCD_DRAW_BUFFER_HEIGHT = 8;
 static_assert(FACTORY_LCD_H_RES * BROOKESIA_LCD_DRAW_BUFFER_HEIGHT * sizeof(uint16_t) <= 8192);
+
+Phone *s_orca_phone = nullptr;
+int s_orca_app_id = -1;
+
+void launch_orca_from_pill()
+{
+    if (s_orca_phone == nullptr || s_orca_app_id < 0) {
+        return;
+    }
+    esp_brookesia::systems::base::Context::AppEventData event = {
+        .id = s_orca_app_id,
+        .type = esp_brookesia::systems::base::Context::AppEventType::START,
+        .data = nullptr,
+    };
+    (void)s_orca_phone->sendAppEvent(&event);
+}
 
 class BootLoadingUi {
 public:
@@ -591,14 +610,19 @@ extern "C" void app_main(void)
         {"Recorder",   []() -> systems::base::App * { return VoiceRecorder::requestInstance(); }},
         {"Jot",        []() -> systems::base::App * { return Jot::requestInstance(); }},
         {"Settings",   []() -> systems::base::App * { return Settings::requestInstance(); }},
+        {"Orca",       []() -> systems::base::App * { return Orca::requestInstance(); }},
     };
+    s_orca_phone = phone;
     for (size_t i = 0; i < std::size(shortcuts); ++i) {
         const auto &shortcut = shortcuts[i];
         refresh_boot_loading(boot_loading, shortcut.name, 60 + i * 35 / std::size(shortcuts));
         LvLockGuard gui_guard;
         auto *app = shortcut.create();
-        if (!app || phone->getManager().installApp(app) < systems::base::App::APP_ID_MIN) {
+        const int app_id = app ? phone->getManager().installApp(app) : -1;
+        if (app_id < systems::base::App::APP_ID_MIN) {
             ESP_UTILS_LOGE("Could not install %s", shortcut.name);
+        } else if (strcmp(shortcut.name, "Orca") == 0) {
+            s_orca_app_id = app_id;
         }
         boot_loading.attachToSystemLayer(display);
     }
@@ -635,6 +659,17 @@ extern "C" void app_main(void)
         );
     }
 
+    const esp_err_t orca_init_result = orca_backend_init();
+    if (orca_init_result == ESP_OK) {
+        LvLockGuard gui_guard;
+        (void)orca_notify_attach_pill(display, launch_orca_from_pill);
+        if (orca_notify_start() != ESP_OK) {
+            ESP_UTILS_LOGW("Orca background notifier unavailable");
+        }
+    } else {
+        ESP_UTILS_LOGW("Orca backend init failed: %s", esp_err_to_name(orca_init_result));
+    }
+
     {
         LvLockGuard gui_guard;
         boot_loading.attachToSystemLayer(display);
@@ -658,6 +693,7 @@ extern "C" void app_main(void)
         ui_diagnostics_start(phone, display), "Start UI diagnostics failed"
     );
 #if !CONFIG_UI_DIAGNOSTICS_ENABLE
+    orca_serial_register();
     const esp_err_t jot_console_result = jot_serial_console_start();
     if (jot_console_result != ESP_OK) {
         ESP_UTILS_LOGW(

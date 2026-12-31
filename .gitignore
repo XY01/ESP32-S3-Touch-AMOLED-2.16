@@ -26,4 +26,6 @@ release-dist/
 # Local Jot credentials
 jot.cfg
 jot_token.txt
+orca.cfg
+orca_token.txt
 *.token

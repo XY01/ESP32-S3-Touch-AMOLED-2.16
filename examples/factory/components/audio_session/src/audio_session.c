@@ -93,6 +93,8 @@ const char *audio_owner_name(audio_owner_t owner)
         return "VoiceRecorder";
     case AUDIO_OWNER_JOT:
         return "Jot";
+    case AUDIO_OWNER_ORCA:
+        return "Orca";
     case AUDIO_OWNER_DIAGNOSTICS:
         return "Diagnostics";
     case AUDIO_OWNER_MAX:
@@ -458,4 +460,102 @@ esp_err_t session_codec_init(void)
     _is_audio_init = true;
     return ESP_OK;
 
+}
+
+static esp_err_t write_chime_segment(int16_t *stereo_buf, size_t buf_frames,
+                                     uint32_t sample_rate, float freq_hz,
+                                     uint32_t duration_ms, float amp)
+{
+    const uint32_t total_frames = (sample_rate * duration_ms) / 1000U;
+    const uint32_t fade_frames = (sample_rate * 10U) / 1000U;
+    const float two_pi = 6.28318530718f;
+    const float pi = 3.14159265359f;
+    uint32_t written_frames = 0;
+
+    while (written_frames < total_frames) {
+        size_t chunk = total_frames - written_frames;
+        if (chunk > buf_frames) {
+            chunk = buf_frames;
+        }
+        for (size_t i = 0; i < chunk; ++i) {
+            const uint32_t idx = written_frames + (uint32_t)i;
+            float env = 1.0f;
+            if (fade_frames > 0) {
+                if (idx < fade_frames) {
+                    env = 0.5f * (1.0f - cosf(pi * (float)idx / (float)fade_frames));
+                } else if (idx >= total_frames - fade_frames) {
+                    const uint32_t tail = total_frames - 1U - idx;
+                    env = 0.5f * (1.0f - cosf(pi * (float)tail / (float)fade_frames));
+                }
+            }
+            float s = 0.0f;
+            if (freq_hz > 0.0f) {
+                s = sinf(two_pi * freq_hz * (float)idx / (float)sample_rate) * env * amp;
+            }
+            const int16_t pcm = (int16_t)lroundf(s * 32767.0f);
+            stereo_buf[i * 2] = pcm;
+            stereo_buf[i * 2 + 1] = pcm;
+        }
+        size_t bw = 0;
+        esp_err_t ret = session_i2s_write(stereo_buf, chunk * 2U * sizeof(int16_t), &bw, 1000);
+        if (ret != ESP_OK) {
+            return ret;
+        }
+        written_frames += (uint32_t)chunk;
+    }
+    return ESP_OK;
+}
+
+esp_err_t audio_session_play_chime(void)
+{
+    bool acquired = false;
+    portENTER_CRITICAL(&_audio_session_mux);
+    if (_audio_session_owner == AUDIO_OWNER_NONE) {
+        _audio_session_owner = AUDIO_OWNER_ORCA;
+        acquired = true;
+    }
+    portEXIT_CRITICAL(&_audio_session_mux);
+    if (!acquired) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    const int cur_vol = session_codec_volume_get();
+    if (cur_vol <= 0) {
+        (void)audio_session_release(AUDIO_OWNER_ORCA);
+        return ESP_OK;
+    }
+
+    /* 256 stereo 16-bit frames = 1024 bytes. */
+    const size_t buf_frames = 256;
+    int16_t *buf = (int16_t *)malloc(buf_frames * 2U * sizeof(int16_t));
+    if (!buf) {
+        (void)audio_session_release(AUDIO_OWNER_ORCA);
+        return ESP_ERR_NO_MEM;
+    }
+
+    esp_err_t ret = session_codec_init();
+    if (ret == ESP_OK) {
+        ret = session_codec_set_fs(CODEC_DEFAULT_SAMPLE_RATE, CODEC_DEFAULT_BIT_WIDTH,
+                                   I2S_SLOT_MODE_STEREO);
+    }
+    if (ret == ESP_OK) {
+        /* Gentle amplitude so chime is clear without being jarring. */
+        const float amp = (cur_vol > 75) ? 0.24f : 0.30f;
+        ret = write_chime_segment(buf, buf_frames, CODEC_DEFAULT_SAMPLE_RATE, 880.0f, 80, amp);
+        if (ret == ESP_OK) {
+            ret = write_chime_segment(buf, buf_frames, CODEC_DEFAULT_SAMPLE_RATE, 0.0f, 25, 0.0f);
+        }
+        if (ret == ESP_OK) {
+            ret = write_chime_segment(buf, buf_frames, CODEC_DEFAULT_SAMPLE_RATE, 1175.0f, 110, amp);
+        }
+        if (ret == ESP_OK) {
+            /* Short trailing silence avoids cutting the final envelope before PA off. */
+            (void)write_chime_segment(buf, buf_frames, CODEC_DEFAULT_SAMPLE_RATE, 0.0f, 20, 0.0f);
+        }
+    }
+
+    free(buf);
+    (void)session_codec_dev_stop();
+    (void)audio_session_release(AUDIO_OWNER_ORCA);
+    return ret;
 }

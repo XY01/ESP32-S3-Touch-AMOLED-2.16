@@ -28,6 +28,7 @@ static const char *TAG = "jot_serial";
 
 static TaskHandle_t s_console_task = NULL;
 static atomic_bool s_health_task_active = false;
+static jot_serial_line_cb_t s_ext_handler = NULL;
 
 static void jot_serial_write(const char *text)
 {
@@ -196,6 +197,8 @@ static void process_line(char *line)
         } else {
             jot_serial_reply("Jot token error: save failed (%s)\n", esp_err_to_name(err));
         }
+    } else if (s_ext_handler != NULL) {
+        (void)s_ext_handler(p, arg, jot_serial_write);
     }
 }
 
@@ -254,6 +257,11 @@ esp_err_t jot_serial_console_start(void)
         s_console_task = NULL;
         return ESP_ERR_NO_MEM;
     }
-    ESP_LOGI(TAG, "Jot serial console ready (jot_token | jot_token_status | jot_health)");
+    ESP_LOGI(TAG, "Jot serial console ready (jot_token | jot_token_status | jot_health | orca_*)");
     return ESP_OK;
+}
+
+void jot_serial_register_handler(jot_serial_line_cb_t cb)
+{
+    s_ext_handler = cb;
 }

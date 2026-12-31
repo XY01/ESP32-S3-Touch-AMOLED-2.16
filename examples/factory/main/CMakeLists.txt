@@ -9,6 +9,7 @@ idf_component_register(
         Gallery
         Jot
         Motion
+        Orca
         rtc_service
         Settings
         SpecAnalyzer

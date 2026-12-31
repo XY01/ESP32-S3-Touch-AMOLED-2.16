@@ -1,0 +1,4 @@
+version: "0.1.0"
+description: "Orca Needs-You and In-Flight companion app over Tailscale"
+dependencies:
+  idf: ">=5.5"
