@@ -51,10 +51,12 @@ namespace {
 
 constexpr uint32_t BROOKESIA_LVGL_TASK_STACK_SIZE = 16 * 1024;
 // A full-width RGB565 stripe must fit in a single DMA transaction. The
-// LCD bus limit is set in display_qspi_tuning.yaml. Narrow regions can
-// span more rows but LVGL never exceeds this byte capacity.
-constexpr uint16_t BROOKESIA_LCD_DRAW_BUFFER_HEIGHT = 4;
-static_assert(FACTORY_LCD_H_RES * BROOKESIA_LCD_DRAW_BUFFER_HEIGHT * sizeof(uint16_t) <= 4092);
+// LCD bus limit is set in display_qspi_tuning.yaml. Doubling the stripe
+// height from 4 to 8 rows (480x8x2 = 7680 B, 60 passes/frame instead of 120)
+// halves render/QSPI overhead while preserving ~70 KB internal SRAM free
+// when Tailscale is connected.
+constexpr uint16_t BROOKESIA_LCD_DRAW_BUFFER_HEIGHT = 8;
+static_assert(FACTORY_LCD_H_RES * BROOKESIA_LCD_DRAW_BUFFER_HEIGHT * sizeof(uint16_t) <= 8192);
 
 class BootLoadingUi {
 public:
@@ -646,7 +648,12 @@ extern "C" void app_main(void)
     // Wi-Fi callbacks and the status bar service are now initialized, so user
     // interaction can safely enter Settings or launch an application.
     input_guard.enable();
-    ESP_UTILS_LOGI("Brookesia firmware is ready");
+    ESP_UTILS_LOGI(
+        "Brookesia firmware is ready (free internal=%u B, min internal=%u B, free PSRAM=%u B)",
+        static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+        static_cast<unsigned>(heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+        static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT))
+    );
     ESP_UTILS_CHECK_ERROR_EXIT(
         ui_diagnostics_start(phone, display), "Start UI diagnostics failed"
     );

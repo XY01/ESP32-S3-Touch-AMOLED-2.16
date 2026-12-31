@@ -34,7 +34,28 @@ protected:
 private:
     static constexpr size_t WAVE_BAR_COUNT = 28;
     static constexpr size_t BOT_WAVE_BAR_COUNT = 12;
+    static constexpr size_t BOT_WINDOW_SIZE = 12;
+    static constexpr size_t BOT_WINDOW_STEP = 10;
+    static constexpr size_t BOT_PREVIEW_MAX_BYTES = 220;
     static constexpr uint32_t UI_REFRESH_MS = 50;
+
+    struct BotRenderedItem {
+        char id[JOT_ID_MAX];
+        uint32_t hash;
+        int16_t x;
+        int16_t y;
+        int16_t w;
+        int16_t h;
+        bool truncated;
+        bool mine;
+        lv_obj_t *bubble;
+        lv_obj_t *qtag_lbl;
+        lv_obj_t *body_lbl;
+        lv_obj_t *meta_lbl;
+        lv_obj_t *reply_btn;
+        lv_obj_t *opt_btns[JOT_BOT_MAX_OPTIONS];
+        uint8_t opt_count;
+    };
 
     enum class KbMode : uint8_t {
         None = 0,
@@ -104,6 +125,16 @@ private:
     lv_obj_t *_bot_line_label = nullptr;
     lv_obj_t *_bot_refresh_btn = nullptr;
     lv_obj_t *_bot_list = nullptr;
+    lv_obj_t *_bot_load_older_btn = nullptr;
+    lv_obj_t *_bot_load_older_lbl = nullptr;
+    lv_obj_t *_bot_load_newer_btn = nullptr;
+    lv_obj_t *_bot_load_newer_lbl = nullptr;
+    lv_obj_t *_bot_status_card = nullptr;
+    lv_obj_t *_bot_status_lbl = nullptr;
+    lv_obj_t *_bot_status_retry = nullptr;
+    lv_obj_t *_bot_typing_pill = nullptr;
+    lv_obj_t *_bot_typing_lbl = nullptr;
+    lv_obj_t *_bot_detail_overlay = nullptr;
     lv_obj_t *_bot_composer = nullptr;
     lv_obj_t *_bot_timer_label = nullptr;
     lv_obj_t *_bot_stage_label = nullptr;
@@ -114,9 +145,18 @@ private:
     jot_bot_snapshot_t *_bot_snap = nullptr;
     jot_bot_message_t *_bot_msgs = nullptr;
     size_t _bot_msg_count = 0;
+    BotRenderedItem _bot_items[BOT_WINDOW_SIZE] = {};
+    size_t _bot_item_count = 0;
+    size_t _bot_window_end = 0;
+    bool _bot_follow_latest = true;
+    bool _bot_pending_older_scroll = false;
+    bool _bot_pending_newer_scroll = false;
+    bool _bot_msgs_synced_once = false;
     uint32_t _bot_rendered_state_rev = 0;
     uint32_t _bot_rendered_msgs_rev = 0;
     uint32_t _bot_rendered_composer_rev = 0;
+    uint32_t _bot_last_hdr_hash = 0;
+    uint32_t _bot_last_snap_tick = 0;
     bool _bot_rendered_once = false;
     uint32_t _bot_last_poll_tick = 0;
     int _last_bot_badge_key = -999;
@@ -170,7 +210,11 @@ private:
     void showBotView(void);
     void hideBotView(void);
     void updateBotHeader(const jot_bot_snapshot_t &bsnap);
-    void rebuildBotMessages(const jot_bot_snapshot_t &bsnap);
+    void syncBotMessages(const jot_bot_snapshot_t &bsnap);
+    void clearBotRenderedItems(void);
+    BotRenderedItem createBotItem(const jot_bot_message_t &m, bool sending_busy);
+    void showBotMessageDetail(const jot_bot_message_t &m);
+    void hideBotMessageDetail(void);
     void rebuildBotComposer(const jot_bot_snapshot_t &bsnap);
     void updateBotLiveWidgets(const jot_bot_snapshot_t &bsnap);
 
@@ -184,6 +228,9 @@ private:
     static void bot_back_cb(lv_event_t *e);
     static void bot_refresh_cb(lv_event_t *e);
     static void bot_load_older_cb(lv_event_t *e);
+    static void bot_load_newer_cb(lv_event_t *e);
+    static void bot_bubble_tap_cb(lv_event_t *e);
+    static void bot_detail_close_cb(lv_event_t *e);
     static void bot_option_cb(lv_event_t *e);
     static void bot_reply_voice_cb(lv_event_t *e);
     static void bot_clear_reply_cb(lv_event_t *e);

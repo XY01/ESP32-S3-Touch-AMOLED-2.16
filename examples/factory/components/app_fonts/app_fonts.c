@@ -19,6 +19,7 @@ static const size_t MAX_FONT_SIZE = 3 * 1024 * 1024;
 typedef struct {
     lv_font_t *font;
     uint8_t *data;
+    bool attempted;
 } loaded_font_t;
 
 static loaded_font_t s_font_20;
@@ -29,6 +30,10 @@ static const lv_font_t *load(loaded_font_t *cache, const char *path, const lv_fo
     if (cache->font != NULL) {
         return cache->font;
     }
+    if (cache->attempted) {
+        return fallback;
+    }
+    cache->attempted = true;
 
     FILE *file = fopen(path, "rb");
     if (file == NULL || fseek(file, 0, SEEK_END) != 0) {
@@ -82,6 +87,7 @@ static void release(loaded_font_t *cache)
         heap_caps_free(cache->data);
         cache->data = NULL;
     }
+    cache->attempted = false;
 }
 
 const lv_font_t *app_font_text_20(void)

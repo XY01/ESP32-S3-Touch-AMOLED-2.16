@@ -441,9 +441,11 @@ static void publish_bot_state_locked(const jot_bot_state_t *st)
         return;
     }
     if (s_bot_snap) {
-        s_bot_snap->state = *st;
-        s_bot_snap->has_state = true;
-        s_bot_snap->state_rev++;
+        if (!s_bot_snap->has_state || memcmp(&s_bot_snap->state, st, sizeof(*st)) != 0) {
+            s_bot_snap->state = *st;
+            s_bot_snap->has_state = true;
+            s_bot_snap->state_rev++;
+        }
     }
     if (s_snap) {
         s_snap->bot_state_valid = true;
@@ -1934,19 +1936,27 @@ static void do_bot_fetch_chat(uint8_t mode)
         mbedtls_platform_zeroize(&cfg, sizeof(cfg));
         return;
     }
+    const bool was_loaded = s_bot_snap->loaded_once;
+    const bool had_error = (s_bot_snap->chat_error_msg[0] != '\0');
+    bool notify_start = false;
     if (is_older) {
         strlcpy(before_at, s_bot_oldest_at, sizeof(before_at));
         if (!before_at[0] && s_bot_msg_count > 0) {
             strlcpy(before_at, s_bot_msgs[0].at, sizeof(before_at));
         }
         s_bot_snap->loading_older = true;
+        notify_start = true;
     } else if (mode == 1) {
         s_bot_snap->loading_recent = true;
+        notify_start = had_error;
     } else {
         s_bot_snap->loading_initial = true;
+        notify_start = (!was_loaded || had_error);
     }
     s_bot_snap->chat_error_msg[0] = '\0';
-    s_bot_snap->msgs_rev++;
+    if (notify_start) {
+        s_bot_snap->msgs_rev++;
+    }
     unlock_state();
 
     if (is_older && !before_at[0]) {
@@ -1998,8 +2008,11 @@ static void do_bot_fetch_chat(uint8_t mode)
         s_bot_snap->loading_older = false;
         s_bot_snap->loading_recent = false;
         if (err == ESP_OK) {
+            const bool prev_has_more = s_bot_snap->has_more;
+            const bool prev_loaded = s_bot_snap->loaded_once;
             bool added_bot_reply = false;
-            (void)merge_bot_messages_locked(page_msgs, page.msg_count, is_older, &added_bot_reply);
+            const bool msgs_changed = merge_bot_messages_locked(
+                page_msgs, page.msg_count, is_older, &added_bot_reply);
             if (!is_older) {
                 if (!s_bot_snap->loaded_once) {
                     s_bot_snap->has_more = page.has_more;
@@ -2034,7 +2047,11 @@ static void do_bot_fetch_chat(uint8_t mode)
                     s_snap->bot_unread = page.unread;
                 }
             }
-            s_bot_snap->msgs_rev++;
+            if (!msgs_changed &&
+                    (is_older || !prev_loaded || had_error ||
+                     prev_has_more != s_bot_snap->has_more)) {
+                s_bot_snap->msgs_rev++;
+            }
             const int unread_now = page.has_state ? page.state.unread : page.unread;
             should_mark_read = s_bot_snap->active && !is_older &&
                                (added_bot_reply || unread_now > 0);
