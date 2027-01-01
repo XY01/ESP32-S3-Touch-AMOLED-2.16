@@ -61,6 +61,7 @@ typedef struct {
     int needs_you_count;
     int needs_you_actionable;
     int in_flight_count;
+    int waiting_count;
     int live_worker_count;
     int hosts_online;
     int hosts_total;

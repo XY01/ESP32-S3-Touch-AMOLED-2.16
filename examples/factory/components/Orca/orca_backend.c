@@ -731,9 +731,16 @@ static void do_poll(bool force_lists)
         orca_notify_mark_seeded();
         orca_notify_set_badge_count(actionable);
 
+        int active_if = 0;
+        int waiting_if = 0;
         for (uint8_t i = 0; i < if_meta.count; ++i) {
-            if (new_if[i].is_worker && strcmp(new_if[i].state, "waiting") != 0) {
-                live_workers++;
+            if (strcmp(new_if[i].state, "waiting") == 0) {
+                waiting_if++;
+            } else {
+                active_if++;
+                if (new_if[i].is_worker) {
+                    live_workers++;
+                }
             }
         }
 
@@ -747,7 +754,8 @@ static void do_poll(bool force_lists)
             s_snap->rev = sum->rev;
             s_snap->needs_you_count = (int)ask_meta.count;
             s_snap->needs_you_actionable = actionable;
-            s_snap->in_flight_count = (int)if_meta.count;
+            s_snap->in_flight_count = active_if;
+            s_snap->waiting_count = waiting_if;
             s_snap->live_worker_count = live_workers;
             s_snap->hosts_online = sum->hosts_online;
             s_snap->hosts_total = sum->hosts_total;

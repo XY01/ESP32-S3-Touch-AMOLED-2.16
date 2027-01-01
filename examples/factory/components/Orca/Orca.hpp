@@ -70,6 +70,7 @@ private:
         int16_t h;
         lv_obj_t *card;
         lv_obj_t *badge_dot;
+        lv_obj_t *badge_pill;
         lv_obj_t *meta_lbl;
         lv_obj_t *elapsed_lbl;
         lv_obj_t *title_lbl;
@@ -115,6 +116,10 @@ private:
     lv_obj_t *_setup_view = nullptr;
     lv_obj_t *_ny_list = nullptr;
     lv_obj_t *_ny_empty = nullptr;
+    lv_obj_t *_wait_toggle_btn = nullptr;
+    lv_obj_t *_wait_toggle_lbl = nullptr;
+    lv_obj_t *_wait_toggle_hint = nullptr;
+    lv_obj_t *_ny_bottom_pad = nullptr;
     lv_obj_t *_if_list = nullptr;
     lv_obj_t *_if_empty = nullptr;
 
@@ -122,6 +127,15 @@ private:
     size_t _ny_rendered_count = 0;
     RenderedInFlightCard _if_cards[ORCA_MAX_IN_FLIGHT] = {};
     size_t _if_rendered_count = 0;
+    RenderedInFlightCard _wait_cards[ORCA_MAX_IN_FLIGHT] = {};
+    size_t _wait_rendered_count = 0;
+    size_t _inflight_total = 0;
+    uint8_t _active_if_idx[ORCA_MAX_IN_FLIGHT] = {};
+    size_t _active_if_count = 0;
+    uint8_t _waiting_if_idx[ORCA_MAX_IN_FLIGHT] = {};
+    size_t _waiting_if_count = 0;
+    bool _waiting_expanded = false;
+    int16_t _wait_anchor_y = 8;
 
     /* Ask detail overlay */
     lv_obj_t *_detail_overlay = nullptr;
@@ -182,6 +196,11 @@ private:
     void updateTimerRate(orca_composer_state_t comp);
     void updateHeader(const orca_snapshot_t &snap);
     void updateLinkDot(const orca_snapshot_t &snap);
+    void partitionInFlight();
+    void reconcileStatusCard(
+        lv_obj_t *parent, RenderedInFlightCard &rc, const orca_in_flight_item_t &it,
+        size_t slot_idx, int16_t cur_y, bool is_waiting, lv_event_cb_t cb);
+    void reconcileWaitingRollout(int16_t start_y);
     void reconcileNeedsYou(const orca_snapshot_t &snap);
     void reconcileInFlight(const orca_snapshot_t &snap);
     void switchTab(Tab tab);
@@ -214,6 +233,8 @@ private:
     static void gear_cb(lv_event_t *e);
     static void ask_card_cb(lv_event_t *e);
     static void if_card_cb(lv_event_t *e);
+    static void wait_toggle_cb(lv_event_t *e);
+    static void wait_card_cb(lv_event_t *e);
     static void opt_btn_cb(lv_event_t *e);
     static void confirm_cancel_cb(lv_event_t *e);
     static void confirm_send_cb(lv_event_t *e);

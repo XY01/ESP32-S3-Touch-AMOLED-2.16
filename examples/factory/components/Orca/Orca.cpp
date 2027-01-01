@@ -67,7 +67,6 @@ constexpr uint32_t COL_AMBER    = 0xFFB74D;
 constexpr uint32_t COL_RED      = 0xE53946;
 constexpr uint32_t COL_ERR      = 0xF06A6A;
 constexpr uint32_t COL_TEAL     = 0x26A69A;
-constexpr uint32_t COL_PURPLE   = 0xB39DDB;
 
 constexpr int SAFE_BOTTOM_Y     = 458;
 constexpr int HDR_H             = 56;
@@ -80,7 +79,8 @@ lv_style_t s_list_style;
 lv_style_t s_card_style;
 lv_style_t s_card_amber_style;
 lv_style_t s_card_cyan_style;
-lv_style_t s_card_purple_style;
+lv_style_t s_card_waiting_style;
+lv_style_t s_waiting_hdr_style;
 lv_style_t s_opt_style;
 lv_style_t s_opt_sel_style;
 lv_style_t s_btn_style;
@@ -113,7 +113,8 @@ void ensure_styles()
     init_opaque_style(&s_card_style, COL_CARD, 8, 0, 0);
     init_opaque_style(&s_card_amber_style, COL_CARD, 8, 2, COL_AMBER);
     init_opaque_style(&s_card_cyan_style, COL_CARD, 8, 2, COL_CYAN);
-    init_opaque_style(&s_card_purple_style, COL_CARD, 8, 2, COL_PURPLE);
+    init_opaque_style(&s_card_waiting_style, COL_CARD, 8, 1, 0x214845);
+    init_opaque_style(&s_waiting_hdr_style, 0x101C20, 8, 1, 0x214845);
     init_opaque_style(&s_opt_style, 0x16324A, 8, 1, COL_BORDER);
     init_opaque_style(&s_opt_sel_style, 0x1A4E6E, 8, 2, COL_CYAN);
     init_opaque_style(&s_btn_style, COL_BTN, 8, 1, COL_BORDER);
@@ -130,7 +131,7 @@ struct InFlightVisual {
 InFlightVisual inflight_visual(const orca_in_flight_item_t &it)
 {
     if (strcmp(it.state, "waiting") == 0) {
-        return { "WAITING", COL_PURPLE, &s_card_purple_style };
+        return { "WAITING", COL_TEAL, &s_card_waiting_style };
     }
     if (it.is_worker || strcmp(it.state, "working") == 0) {
         return { "WORKING", COL_AMBER, &s_card_cyan_style };
@@ -429,6 +430,11 @@ bool Orca::run(void)
     _last_reply_sent_rev = 0;
     _notice_hide_tick = 0;
     _has_active_ask = false;
+    _waiting_expanded = false;
+    _inflight_total = 0;
+    _active_if_count = 0;
+    _waiting_if_count = 0;
+    _wait_anchor_y = 8;
     memset(_selected_mask, 0, sizeof(_selected_mask));
     memset(_wave_hist, 0, sizeof(_wave_hist));
 
@@ -666,6 +672,35 @@ void Orca::createUi()
                             tab_if_cb, this);
     lv_obj_align(ej, LV_ALIGN_TOP_MID, 0, 108);
 
+    /* Collapsible Waiting rollout toggle row (hidden when count == 0) */
+    _wait_toggle_btn = lv_button_create(_ny_list);
+    lv_obj_remove_style_all(_wait_toggle_btn);
+    lv_obj_add_style(_wait_toggle_btn, &s_waiting_hdr_style, LV_PART_MAIN);
+    lv_obj_set_size(_wait_toggle_btn, CARD_W, 40);
+    lv_obj_set_pos(_wait_toggle_btn, CARD_X, 8);
+    lv_obj_add_event_cb(_wait_toggle_btn, wait_toggle_cb, LV_EVENT_CLICKED, this);
+    lv_obj_add_flag(_wait_toggle_btn, LV_OBJ_FLAG_HIDDEN);
+    clear_scroll_focus(_wait_toggle_btn);
+
+    _wait_toggle_lbl = lv_label_create(_wait_toggle_btn);
+    lv_label_set_text(_wait_toggle_lbl, LV_SYMBOL_RIGHT "  Waiting (0)");
+    lv_obj_set_style_text_font(_wait_toggle_lbl, &lv_font_montserrat_14, LV_PART_MAIN);
+    lv_obj_set_style_text_color(_wait_toggle_lbl, lv_color_hex(COL_TEAL), LV_PART_MAIN);
+    lv_obj_align(_wait_toggle_lbl, LV_ALIGN_LEFT_MID, 14, 0);
+
+    _wait_toggle_hint = lv_label_create(_wait_toggle_btn);
+    lv_label_set_text(_wait_toggle_hint, "Show");
+    lv_obj_set_style_text_font(_wait_toggle_hint, &lv_font_montserrat_12, LV_PART_MAIN);
+    lv_obj_set_style_text_color(_wait_toggle_hint, lv_color_hex(COL_DIM), LV_PART_MAIN);
+    lv_obj_align(_wait_toggle_hint, LV_ALIGN_RIGHT_MID, -14, 0);
+
+    _ny_bottom_pad = lv_obj_create(_ny_list);
+    lv_obj_remove_style_all(_ny_bottom_pad);
+    lv_obj_set_size(_ny_bottom_pad, 10, 12);
+    lv_obj_set_pos(_ny_bottom_pad, 0, 8);
+    lv_obj_add_flag(_ny_bottom_pad, LV_OBJ_FLAG_HIDDEN);
+    clear_scroll_focus(_ny_bottom_pad);
+
     /* In-Flight scroll list (ZERO FLEX) */
     _if_list = lv_obj_create(_root);
     lv_obj_remove_style_all(_if_list);
@@ -727,12 +762,21 @@ void Orca::destroyUi()
     _setup_view = nullptr;
     _ny_list = nullptr;
     _ny_empty = nullptr;
+    _wait_toggle_btn = nullptr;
+    _wait_toggle_lbl = nullptr;
+    _wait_toggle_hint = nullptr;
+    _ny_bottom_pad = nullptr;
     _if_list = nullptr;
     _if_empty = nullptr;
     memset(_ny_cards, 0, sizeof(_ny_cards));
     _ny_rendered_count = 0;
     memset(_if_cards, 0, sizeof(_if_cards));
     _if_rendered_count = 0;
+    memset(_wait_cards, 0, sizeof(_wait_cards));
+    _wait_rendered_count = 0;
+    _inflight_total = 0;
+    _active_if_count = 0;
+    _waiting_if_count = 0;
     _detail_overlay = nullptr;
     _detail_hdr_lbl = nullptr;
     _detail_full_btn = nullptr;
@@ -866,6 +910,221 @@ void Orca::switchTab(Tab tab)
     }
 }
 
+void Orca::partitionInFlight()
+{
+    _inflight_total = orca_backend_get_in_flight(_inflight, ORCA_MAX_IN_FLIGHT);
+    _active_if_count = 0;
+    _waiting_if_count = 0;
+    for (size_t i = 0; i < _inflight_total; ++i) {
+        if (strcmp(_inflight[i].state, "waiting") == 0) {
+            _waiting_if_idx[_waiting_if_count++] = static_cast<uint8_t>(i);
+        } else {
+            _active_if_idx[_active_if_count++] = static_cast<uint8_t>(i);
+        }
+    }
+}
+
+void Orca::reconcileStatusCard(
+    lv_obj_t *parent, RenderedInFlightCard &rc, const orca_in_flight_item_t &it,
+    size_t slot_idx, int16_t cur_y, bool is_waiting, lv_event_cb_t cb)
+{
+    const lv_font_t *f20 = text_font_20();
+    const uint32_t h = hash_inflight(it);
+    const bool same_slot = (rc.card != nullptr && strcmp(rc.id, it.id) == 0);
+    const bool needs_update = (!same_slot || rc.hash != h);
+
+    if (rc.card == nullptr) {
+        const InFlightVisual vis = inflight_visual(it);
+        rc.card = lv_button_create(parent);
+        lv_obj_remove_style_all(rc.card);
+        lv_obj_add_style(rc.card, vis.card_style, LV_PART_MAIN);
+        lv_obj_add_event_cb(rc.card, cb, LV_EVENT_CLICKED,
+                            reinterpret_cast<void *>(static_cast<uintptr_t>(slot_idx)));
+        clear_scroll_focus(rc.card);
+
+        if (is_waiting) {
+            rc.badge_pill = lv_obj_create(rc.card);
+            lv_obj_remove_style_all(rc.badge_pill);
+            lv_obj_set_size(rc.badge_pill, 68, 18);
+            lv_obj_set_pos(rc.badge_pill, 14, 9);
+            lv_obj_add_style(rc.badge_pill, &s_pill_teal_style, LV_PART_MAIN);
+            lv_obj_clear_flag(rc.badge_pill, LV_OBJ_FLAG_CLICKABLE);
+            clear_scroll_focus(rc.badge_pill);
+
+            lv_obj_t *pl = lv_label_create(rc.badge_pill);
+            lv_label_set_text(pl, "WAITING");
+            lv_obj_set_style_text_font(pl, &lv_font_montserrat_10, LV_PART_MAIN);
+            lv_obj_set_style_text_color(pl, lv_color_hex(COL_TEAL), LV_PART_MAIN);
+            lv_obj_center(pl);
+
+            rc.meta_lbl = lv_label_create(rc.card);
+            lv_obj_set_style_text_font(rc.meta_lbl, &lv_font_montserrat_12, LV_PART_MAIN);
+            lv_obj_set_pos(rc.meta_lbl, 90, 10);
+            lv_obj_set_width(rc.meta_lbl, 278);
+            lv_label_set_long_mode(rc.meta_lbl, LV_LABEL_LONG_MODE_DOTS);
+        } else {
+            rc.badge_dot = lv_obj_create(rc.card);
+            lv_obj_remove_style_all(rc.badge_dot);
+            lv_obj_set_size(rc.badge_dot, 8, 8);
+            lv_obj_set_pos(rc.badge_dot, 14, 13);
+            lv_obj_set_style_radius(rc.badge_dot, LV_RADIUS_CIRCLE, LV_PART_MAIN);
+            lv_obj_set_style_bg_opa(rc.badge_dot, LV_OPA_COVER, LV_PART_MAIN);
+            lv_obj_clear_flag(rc.badge_dot, LV_OBJ_FLAG_CLICKABLE);
+
+            rc.meta_lbl = lv_label_create(rc.card);
+            lv_obj_set_style_text_font(rc.meta_lbl, &lv_font_montserrat_12, LV_PART_MAIN);
+            lv_obj_set_pos(rc.meta_lbl, 28, 10);
+            lv_obj_set_width(rc.meta_lbl, 340);
+            lv_label_set_long_mode(rc.meta_lbl, LV_LABEL_LONG_MODE_DOTS);
+        }
+
+        rc.elapsed_lbl = lv_label_create(rc.card);
+        lv_obj_set_style_text_font(rc.elapsed_lbl, &lv_font_montserrat_12, LV_PART_MAIN);
+        lv_obj_set_style_text_color(rc.elapsed_lbl, lv_color_hex(COL_DIM), LV_PART_MAIN);
+        lv_obj_set_pos(rc.elapsed_lbl, 376, 10);
+        lv_obj_set_width(rc.elapsed_lbl, 66);
+        lv_obj_set_style_text_align(rc.elapsed_lbl, LV_TEXT_ALIGN_RIGHT, LV_PART_MAIN);
+
+        rc.title_lbl = lv_label_create(rc.card);
+        lv_obj_set_style_text_font(rc.title_lbl, f20, LV_PART_MAIN);
+        lv_obj_set_style_text_color(rc.title_lbl, lv_color_hex(COL_TEXT), LV_PART_MAIN);
+        lv_label_set_long_mode(rc.title_lbl, LV_LABEL_LONG_MODE_WRAP);
+        lv_obj_set_width(rc.title_lbl, CARD_W - 28);
+        lv_obj_set_pos(rc.title_lbl, 14, is_waiting ? 32 : 30);
+
+        rc.sub_lbl = lv_label_create(rc.card);
+        lv_obj_set_style_text_font(rc.sub_lbl, &lv_font_montserrat_12, LV_PART_MAIN);
+        lv_obj_set_style_text_color(rc.sub_lbl, lv_color_hex(COL_MUTED), LV_PART_MAIN);
+        lv_label_set_long_mode(rc.sub_lbl, LV_LABEL_LONG_MODE_DOTS);
+        lv_obj_set_width(rc.sub_lbl, CARD_W - 28);
+    }
+
+    if (needs_update) {
+        strlcpy(rc.id, it.id, sizeof(rc.id));
+        rc.hash = h;
+
+        const InFlightVisual vis = inflight_visual(it);
+        if (!is_waiting) {
+            lv_obj_remove_style(rc.card, &s_card_style, LV_PART_MAIN);
+            lv_obj_remove_style(rc.card, &s_card_cyan_style, LV_PART_MAIN);
+            lv_obj_add_style(rc.card, vis.card_style, LV_PART_MAIN);
+            lv_obj_set_style_bg_color(rc.badge_dot, lv_color_hex(vis.color), LV_PART_MAIN);
+
+            char meta[96];
+            snprintf(meta, sizeof(meta), "%s  -  %s  -  %s", vis.label, it.host, it.bot);
+            lv_label_set_text(rc.meta_lbl, meta);
+            lv_obj_set_style_text_color(rc.meta_lbl, lv_color_hex(vis.color), LV_PART_MAIN);
+        } else {
+            char meta[80];
+            snprintf(meta, sizeof(meta), "%s  -  %s", it.host, it.bot);
+            lv_label_set_text(rc.meta_lbl, meta);
+            lv_obj_set_style_text_color(rc.meta_lbl, lv_color_hex(COL_MUTED), LV_PART_MAIN);
+        }
+
+        char el[16];
+        format_age_short(it.elapsed_s, el, sizeof(el));
+        lv_label_set_text(rc.elapsed_lbl, el);
+
+        char title_trunc[100];
+        truncate_utf8_preview(it.title, title_trunc, sizeof(title_trunc), 88);
+        lv_label_set_text(rc.title_lbl, title_trunc);
+        const lv_coord_t th = measure_text_h(title_trunc, f20, CARD_W - 28, 2);
+        const lv_coord_t title_h = (th > 54) ? 54 : (th < 24 ? 24 : th);
+        lv_obj_set_height(rc.title_lbl, title_h);
+
+        char sub[140];
+        if (it.agent[0] && it.workspace[0]) {
+            snprintf(sub, sizeof(sub), "%s  -  %s", it.agent, it.workspace);
+        } else if (it.agent[0]) {
+            strlcpy(sub, it.agent, sizeof(sub));
+        } else if (it.workspace[0]) {
+            strlcpy(sub, it.workspace, sizeof(sub));
+        } else {
+            strlcpy(sub, it.state[0] ? it.state : "active", sizeof(sub));
+        }
+        lv_label_set_text(rc.sub_lbl, sub);
+        const lv_coord_t title_y = is_waiting ? 32 : 30;
+        const lv_coord_t sy = title_y + title_h + 6;
+        lv_obj_set_pos(rc.sub_lbl, 14, sy);
+        rc.h = static_cast<int16_t>(sy + 26);
+        lv_obj_set_size(rc.card, CARD_W, rc.h);
+    }
+
+    if (rc.y != cur_y || needs_update) {
+        rc.y = cur_y;
+        lv_obj_set_pos(rc.card, CARD_X, cur_y);
+    }
+}
+
+void Orca::reconcileWaitingRollout(int16_t start_y)
+{
+    if (!_wait_toggle_btn || !_ny_bottom_pad) {
+        return;
+    }
+
+    if (_waiting_if_count == 0) {
+        _waiting_expanded = false;
+        for (size_t i = 0; i < _wait_rendered_count; ++i) {
+            if (_wait_cards[i].card) {
+                lv_obj_delete(_wait_cards[i].card);
+            }
+        }
+        memset(_wait_cards, 0, sizeof(_wait_cards));
+        _wait_rendered_count = 0;
+        lv_obj_add_flag(_wait_toggle_btn, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(_ny_bottom_pad, LV_OBJ_FLAG_HIDDEN);
+        return;
+    }
+
+    char hdr[48];
+    snprintf(hdr, sizeof(hdr), "%s  Waiting (%u)",
+             _waiting_expanded ? LV_SYMBOL_DOWN : LV_SYMBOL_RIGHT,
+             static_cast<unsigned>(_waiting_if_count));
+    lv_label_set_text(_wait_toggle_lbl, hdr);
+    lv_label_set_text(_wait_toggle_hint, _waiting_expanded ? "Hide" : "Show");
+    lv_obj_set_pos(_wait_toggle_btn, CARD_X, start_y);
+    lv_obj_clear_flag(_wait_toggle_btn, LV_OBJ_FLAG_HIDDEN);
+
+    if (!_waiting_expanded) {
+        for (size_t i = 0; i < _wait_rendered_count; ++i) {
+            if (_wait_cards[i].card) {
+                lv_obj_delete(_wait_cards[i].card);
+            }
+        }
+        memset(_wait_cards, 0, sizeof(_wait_cards));
+        _wait_rendered_count = 0;
+
+        lv_obj_set_pos(_ny_bottom_pad, 0, start_y + 40);
+        lv_obj_set_height(_ny_bottom_pad, 16);
+        lv_obj_clear_flag(_ny_bottom_pad, LV_OBJ_FLAG_HIDDEN);
+
+        if (_ny_list && lv_obj_get_scroll_y(_ny_list) > start_y) {
+            const int32_t target = (start_y > 80) ? (start_y - 80) : 0;
+            lv_obj_scroll_to_y(_ny_list, target, LV_ANIM_OFF);
+        }
+        return;
+    }
+
+    for (size_t i = _waiting_if_count; i < _wait_rendered_count; ++i) {
+        if (_wait_cards[i].card) {
+            lv_obj_delete(_wait_cards[i].card);
+            memset(&_wait_cards[i], 0, sizeof(RenderedInFlightCard));
+        }
+    }
+
+    int16_t cur_y = static_cast<int16_t>(start_y + 40 + CARD_GAP);
+    for (size_t i = 0; i < _waiting_if_count; ++i) {
+        const size_t src = _waiting_if_idx[i];
+        reconcileStatusCard(_ny_list, _wait_cards[i], _inflight[src], i, cur_y, true, wait_card_cb);
+        cur_y = static_cast<int16_t>(cur_y + _wait_cards[i].h + CARD_GAP);
+    }
+    _wait_rendered_count = _waiting_if_count;
+
+    lv_obj_set_pos(_ny_bottom_pad, 0, cur_y);
+    lv_obj_set_height(_ny_bottom_pad, 12);
+    lv_obj_clear_flag(_ny_bottom_pad, LV_OBJ_FLAG_HIDDEN);
+}
+
 void Orca::reconcileNeedsYou(const orca_snapshot_t &snap)
 {
     const size_t n = orca_backend_get_needs_you(_asks, ORCA_MAX_NEEDS_YOU);
@@ -878,7 +1137,17 @@ void Orca::reconcileNeedsYou(const orca_snapshot_t &snap)
         }
         memset(_ny_cards, 0, sizeof(_ny_cards));
         _ny_rendered_count = 0;
+        if (_waiting_if_count > 0) {
+            lv_obj_set_size(_ny_empty, 420, 168);
+            lv_obj_set_pos(_ny_empty, 30, 16);
+            _wait_anchor_y = 196;
+        } else {
+            lv_obj_set_size(_ny_empty, 420, 180);
+            lv_obj_set_pos(_ny_empty, 30, 80);
+            _wait_anchor_y = 268;
+        }
         lv_obj_clear_flag(_ny_empty, LV_OBJ_FLAG_HIDDEN);
+        reconcileWaitingRollout(_wait_anchor_y);
         return;
     }
     lv_obj_add_flag(_ny_empty, LV_OBJ_FLAG_HIDDEN);
@@ -1006,12 +1275,14 @@ void Orca::reconcileNeedsYou(const orca_snapshot_t &snap)
         cur_y = static_cast<int16_t>(cur_y + rc.h + CARD_GAP);
     }
     _ny_rendered_count = n;
+    _wait_anchor_y = static_cast<int16_t>(cur_y + 4);
+    reconcileWaitingRollout(_wait_anchor_y);
     (void)snap;
 }
 
 void Orca::reconcileInFlight(const orca_snapshot_t &snap)
 {
-    const size_t n = orca_backend_get_in_flight(_inflight, ORCA_MAX_IN_FLIGHT);
+    const size_t n = _active_if_count;
 
     if (n == 0) {
         for (size_t i = 0; i < _if_rendered_count; ++i) {
@@ -1034,107 +1305,10 @@ void Orca::reconcileInFlight(const orca_snapshot_t &snap)
     }
 
     int16_t cur_y = 8;
-    const lv_font_t *f20 = text_font_20();
-
     for (size_t i = 0; i < n; ++i) {
-        const orca_in_flight_item_t &it = _inflight[i];
-        const uint32_t h = hash_inflight(it);
-        RenderedInFlightCard &rc = _if_cards[i];
-        const bool same_slot = (rc.card != nullptr && strcmp(rc.id, it.id) == 0);
-        const bool needs_update = (!same_slot || rc.hash != h);
-
-        if (rc.card == nullptr) {
-            const InFlightVisual vis = inflight_visual(it);
-            rc.card = lv_button_create(_if_list);
-            lv_obj_remove_style_all(rc.card);
-            lv_obj_add_style(rc.card, vis.card_style, LV_PART_MAIN);
-            lv_obj_add_event_cb(rc.card, if_card_cb, LV_EVENT_CLICKED,
-                                reinterpret_cast<void *>(static_cast<uintptr_t>(i)));
-            clear_scroll_focus(rc.card);
-
-            rc.badge_dot = lv_obj_create(rc.card);
-            lv_obj_remove_style_all(rc.badge_dot);
-            lv_obj_set_size(rc.badge_dot, 8, 8);
-            lv_obj_set_pos(rc.badge_dot, 14, 13);
-            lv_obj_set_style_radius(rc.badge_dot, LV_RADIUS_CIRCLE, LV_PART_MAIN);
-            lv_obj_set_style_bg_opa(rc.badge_dot, LV_OPA_COVER, LV_PART_MAIN);
-
-            rc.meta_lbl = lv_label_create(rc.card);
-            lv_obj_set_style_text_font(rc.meta_lbl, &lv_font_montserrat_12, LV_PART_MAIN);
-            lv_obj_set_pos(rc.meta_lbl, 28, 10);
-            lv_obj_set_width(rc.meta_lbl, 340);
-            lv_label_set_long_mode(rc.meta_lbl, LV_LABEL_LONG_MODE_DOTS);
-
-            rc.elapsed_lbl = lv_label_create(rc.card);
-            lv_obj_set_style_text_font(rc.elapsed_lbl, &lv_font_montserrat_12, LV_PART_MAIN);
-            lv_obj_set_style_text_color(rc.elapsed_lbl, lv_color_hex(COL_DIM), LV_PART_MAIN);
-            lv_obj_set_pos(rc.elapsed_lbl, 376, 10);
-            lv_obj_set_width(rc.elapsed_lbl, 66);
-            lv_obj_set_style_text_align(rc.elapsed_lbl, LV_TEXT_ALIGN_RIGHT, LV_PART_MAIN);
-
-            rc.title_lbl = lv_label_create(rc.card);
-            lv_obj_set_style_text_font(rc.title_lbl, f20, LV_PART_MAIN);
-            lv_obj_set_style_text_color(rc.title_lbl, lv_color_hex(COL_TEXT), LV_PART_MAIN);
-            lv_label_set_long_mode(rc.title_lbl, LV_LABEL_LONG_MODE_WRAP);
-            lv_obj_set_width(rc.title_lbl, CARD_W - 28);
-            lv_obj_set_pos(rc.title_lbl, 14, 30);
-
-            rc.sub_lbl = lv_label_create(rc.card);
-            lv_obj_set_style_text_font(rc.sub_lbl, &lv_font_montserrat_12, LV_PART_MAIN);
-            lv_obj_set_style_text_color(rc.sub_lbl, lv_color_hex(COL_MUTED), LV_PART_MAIN);
-            lv_label_set_long_mode(rc.sub_lbl, LV_LABEL_LONG_MODE_DOTS);
-            lv_obj_set_width(rc.sub_lbl, CARD_W - 28);
-        }
-
-        if (needs_update) {
-            strlcpy(rc.id, it.id, sizeof(rc.id));
-            rc.hash = h;
-
-            const InFlightVisual vis = inflight_visual(it);
-            lv_obj_remove_style(rc.card, &s_card_style, LV_PART_MAIN);
-            lv_obj_remove_style(rc.card, &s_card_cyan_style, LV_PART_MAIN);
-            lv_obj_remove_style(rc.card, &s_card_purple_style, LV_PART_MAIN);
-            lv_obj_add_style(rc.card, vis.card_style, LV_PART_MAIN);
-
-            lv_obj_set_style_bg_color(rc.badge_dot, lv_color_hex(vis.color), LV_PART_MAIN);
-            char meta[96];
-            snprintf(meta, sizeof(meta), "%s  -  %s  -  %s", vis.label, it.host, it.bot);
-            lv_label_set_text(rc.meta_lbl, meta);
-            lv_obj_set_style_text_color(rc.meta_lbl, lv_color_hex(vis.color), LV_PART_MAIN);
-
-            char el[16];
-            format_age_short(it.elapsed_s, el, sizeof(el));
-            lv_label_set_text(rc.elapsed_lbl, el);
-
-            char title_trunc[100];
-            truncate_utf8_preview(it.title, title_trunc, sizeof(title_trunc), 88);
-            lv_label_set_text(rc.title_lbl, title_trunc);
-            const lv_coord_t th = measure_text_h(title_trunc, f20, CARD_W - 28, 2);
-            const lv_coord_t title_h = (th > 54) ? 54 : (th < 24 ? 24 : th);
-            lv_obj_set_height(rc.title_lbl, title_h);
-
-            char sub[140];
-            if (it.agent[0] && it.workspace[0]) {
-                snprintf(sub, sizeof(sub), "%s  -  %s", it.agent, it.workspace);
-            } else if (it.agent[0]) {
-                strlcpy(sub, it.agent, sizeof(sub));
-            } else if (it.workspace[0]) {
-                strlcpy(sub, it.workspace, sizeof(sub));
-            } else {
-                strlcpy(sub, it.state[0] ? it.state : "active", sizeof(sub));
-            }
-            lv_label_set_text(rc.sub_lbl, sub);
-            const lv_coord_t sy = 30 + title_h + 6;
-            lv_obj_set_pos(rc.sub_lbl, 14, sy);
-            rc.h = static_cast<int16_t>(sy + 26);
-            lv_obj_set_size(rc.card, CARD_W, rc.h);
-        }
-
-        if (rc.y != cur_y || needs_update) {
-            rc.y = cur_y;
-            lv_obj_set_pos(rc.card, CARD_X, cur_y);
-        }
-        cur_y = static_cast<int16_t>(cur_y + rc.h + CARD_GAP);
+        const size_t src = _active_if_idx[i];
+        reconcileStatusCard(_if_list, _if_cards[i], _inflight[src], i, cur_y, false, if_card_cb);
+        cur_y = static_cast<int16_t>(cur_y + _if_cards[i].h + CARD_GAP);
     }
     _if_rendered_count = n;
     (void)snap;
@@ -1688,7 +1862,7 @@ void Orca::showInFlightDetail(const orca_in_flight_item_t &item)
     lv_obj_remove_style_all(card);
     lv_obj_set_size(card, 444, 320);
     lv_obj_set_pos(card, 18, 70);
-    lv_obj_add_style(card, vis.card_style == &s_card_purple_style ? &s_card_purple_style : &s_card_cyan_style,
+    lv_obj_add_style(card, vis.card_style == &s_card_waiting_style ? &s_card_waiting_style : &s_card_cyan_style,
                      LV_PART_MAIN);
     clear_scroll_focus(card);
 
@@ -2058,6 +2232,7 @@ void Orca::tick()
         _last_lists_rev = _snap->lists_rev;
         updateHeader(*_snap);
         if (_snap->has_token) {
+            partitionInFlight();
             reconcileNeedsYou(*_snap);
             reconcileInFlight(*_snap);
         }
@@ -2184,8 +2359,32 @@ void Orca::ask_card_cb(lv_event_t *e)
 void Orca::if_card_cb(lv_event_t *e)
 {
     const size_t idx = static_cast<size_t>(reinterpret_cast<uintptr_t>(lv_event_get_user_data(e)));
-    if (_instance && _instance->_inflight && _instance->_snap && idx < _instance->_snap->in_flight_len) {
-        _instance->showInFlightDetail(_instance->_inflight[idx]);
+    if (_instance && _instance->_inflight && idx < _instance->_active_if_count) {
+        const size_t src = _instance->_active_if_idx[idx];
+        if (src < _instance->_inflight_total) {
+            _instance->showInFlightDetail(_instance->_inflight[src]);
+        }
+    }
+}
+
+void Orca::wait_toggle_cb(lv_event_t *e)
+{
+    auto *self = static_cast<Orca *>(lv_event_get_user_data(e));
+    if (!self) {
+        return;
+    }
+    self->_waiting_expanded = !self->_waiting_expanded;
+    self->reconcileWaitingRollout(self->_wait_anchor_y);
+}
+
+void Orca::wait_card_cb(lv_event_t *e)
+{
+    const size_t idx = static_cast<size_t>(reinterpret_cast<uintptr_t>(lv_event_get_user_data(e)));
+    if (_instance && _instance->_inflight && idx < _instance->_waiting_if_count) {
+        const size_t src = _instance->_waiting_if_idx[idx];
+        if (src < _instance->_inflight_total) {
+            _instance->showInFlightDetail(_instance->_inflight[src]);
+        }
     }
 }
 
