@@ -689,6 +689,57 @@ public:
                          wg_idx,
                          static_cast<int>(derp_up),
                          peer_count);
+                xSemaphoreTake(ml_mutex_, portMAX_DELAY);
+                if (ml_ != nullptr) {
+                    const uint64_t now_ms = ml_get_time_ms();
+                    char stun_ep[24] = {};
+                    format_endpoint(ml_->stun_public_ip, ml_->stun_public_port, stun_ep, sizeof(stun_ep));
+                    ESP_LOGW(TAG,
+                             "  self: home_derp=%u derp_conn=%d local_port=%u stun=%s",
+                             static_cast<unsigned>(ml_->derp_home_region),
+                             static_cast<int>(ml_->derp.connected),
+                             static_cast<unsigned>(ml_->disco_local_port),
+                             stun_ep[0] ? stun_ep : "none");
+                    bool by_name = false;
+                    const int pidx = find_peer_slot_locked(ml_, hostname, fallback_ip, &by_name);
+                    if (pidx >= 0) {
+                        const ml_peer_t *p = &ml_->peers[pidx];
+                        ESP_LOGW(TAG,
+                                 "  peer_dbg: idx=%d derp=%u disco=%02x%02x%02x%02x%02x%02x%02x%02x "
+                                 "ping_age=%lld pong_age=%lld upg_age=%lld eps=%d",
+                                 pidx,
+                                 static_cast<unsigned>(p->derp_region),
+                                 p->disco_key[0], p->disco_key[1], p->disco_key[2], p->disco_key[3],
+                                 p->disco_key[4], p->disco_key[5], p->disco_key[6], p->disco_key[7],
+                                 p->last_ping_sent_ms ? static_cast<long long>(now_ms - p->last_ping_sent_ms) : -1LL,
+                                 p->last_pong_recv_ms ? static_cast<long long>(now_ms - p->last_pong_recv_ms) : -1LL,
+                                 p->last_upgrade_ms ? static_cast<long long>(now_ms - p->last_upgrade_ms) : -1LL,
+                                 p->endpoint_count);
+                        for (int ei = 0; ei < p->endpoint_count && ei < ML_MAX_ENDPOINTS; ++ei) {
+                            char ebuf[24] = {};
+                            format_endpoint(p->endpoints[ei].ip, p->endpoints[ei].port, ebuf, sizeof(ebuf));
+                            ESP_LOGW(TAG, "    ep[%d]: %s v6=%d ping_age=%lld",
+                                     ei, ebuf, static_cast<int>(p->endpoints[ei].is_ipv6),
+                                     p->endpoints[ei].last_ping_ms
+                                         ? static_cast<long long>(now_ms - p->endpoints[ei].last_ping_ms)
+                                         : -1LL);
+                        }
+                    }
+                    int direct_shown = 0;
+                    for (int di = 0; di < ml_->peer_count && di < ML_MAX_PEERS && direct_shown < 6; ++di) {
+                        const ml_peer_t *dp = &ml_->peers[di];
+                        if (!dp->active || !dp->has_direct_path) {
+                            continue;
+                        }
+                        char dep[24] = {};
+                        format_endpoint(dp->best_ip, dp->best_port, dep, sizeof(dep));
+                        ESP_LOGW(TAG, "  other_direct: %s derp=%u ep=%s eps=%d",
+                                 dp->hostname, static_cast<unsigned>(dp->derp_region),
+                                 dep, dp->endpoint_count);
+                        ++direct_shown;
+                    }
+                }
+                xSemaphoreGive(ml_mutex_);
                 return ESP_ERR_TIMEOUT;
             }
 
