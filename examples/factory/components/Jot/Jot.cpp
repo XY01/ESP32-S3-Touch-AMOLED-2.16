@@ -434,44 +434,48 @@ void Jot::createUi(void)
     lv_obj_clear_flag(header, LV_OBJ_FLAG_SCROLLABLE);
 
     _back_btn = make_btn(
-        header, 38, 40, COL_CARD, COL_BORDER, LV_SYMBOL_LEFT,
+        header, 40, 40, COL_CARD, COL_BORDER, LV_SYMBOL_LEFT,
         COL_TEXT, &lv_font_montserrat_18, header_back_cb, this);
     lv_obj_set_pos(_back_btn, 8, 8);
-    lv_obj_set_ext_click_area(_back_btn, 4);
+    lv_obj_set_ext_click_area(_back_btn, 2);
 
     _bot_btn = make_btn(
-        header, 74, 36, 0x13283A, 0x265475, "BBot",
+        header, 78, 36, 0x13283A, 0x265475, "BBot",
         COL_CYAN, &lv_font_montserrat_14, bot_btn_cb, this);
-    lv_obj_set_pos(_bot_btn, 52, 10);
-    lv_obj_set_ext_click_area(_bot_btn, 3);
+    lv_obj_set_pos(_bot_btn, 54, 10);
+    lv_obj_set_style_pad_hor(_bot_btn, 4, LV_PART_MAIN);
+    lv_obj_set_ext_click_area(_bot_btn, 2);
     _bot_btn_label = lv_obj_get_child(_bot_btn, 0);
 
     _lists_btn = make_btn(
-        header, 64, 36, 0x182334, 0x324764, "Lists",
-        COL_TEXT, &lv_font_montserrat_14, lists_btn_cb, this);
-    lv_obj_set_pos(_lists_btn, 132, 10);
-    lv_obj_set_ext_click_area(_lists_btn, 3);
+        header, 78, 36, 0x122A22, 0x2E7D5B, LV_SYMBOL_LIST " Lists",
+        COL_GREEN, &lv_font_montserrat_14, lists_btn_cb, this);
+    lv_obj_set_pos(_lists_btn, 138, 10);
+    lv_obj_set_style_pad_hor(_lists_btn, 4, LV_PART_MAIN);
+    lv_obj_set_ext_click_area(_lists_btn, 2);
     _lists_btn_label = lv_obj_get_child(_lists_btn, 0);
 
     _recent_btn = make_btn(
-        header, 88, 36, COL_CARD, COL_BORDER, "Recent",
+        header, 84, 36, COL_CARD, COL_BORDER, "Recent",
         COL_TEXT, &lv_font_montserrat_14, recent_btn_cb, this);
-    lv_obj_set_pos(_recent_btn, 202, 10);
+    lv_obj_set_pos(_recent_btn, 222, 10);
+    lv_obj_set_style_pad_hor(_recent_btn, 4, LV_PART_MAIN);
+    lv_obj_set_ext_click_area(_recent_btn, 2);
     _recent_btn_label = lv_obj_get_child(_recent_btn, 0);
 
     _ts_pill = lv_button_create(header);
-    lv_obj_set_size(_ts_pill, 130, 36);
-    lv_obj_set_pos(_ts_pill, 296, 10);
+    lv_obj_set_size(_ts_pill, 114, 36);
+    lv_obj_set_pos(_ts_pill, 312, 10);
     lv_obj_set_style_radius(_ts_pill, 18, LV_PART_MAIN);
     lv_obj_set_style_bg_color(_ts_pill, lv_color_hex(COL_CARD), LV_PART_MAIN);
     lv_obj_set_style_bg_opa(_ts_pill, LV_OPA_COVER, LV_PART_MAIN);
     lv_obj_set_style_border_width(_ts_pill, 1, LV_PART_MAIN);
     lv_obj_set_style_border_color(_ts_pill, lv_color_hex(COL_BORDER), LV_PART_MAIN);
     lv_obj_set_style_shadow_width(_ts_pill, 0, LV_PART_MAIN);
-    lv_obj_set_style_pad_hor(_ts_pill, 8, LV_PART_MAIN);
+    lv_obj_set_style_pad_hor(_ts_pill, 6, LV_PART_MAIN);
     lv_obj_set_flex_flow(_ts_pill, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(_ts_pill, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_set_style_pad_column(_ts_pill, 6, LV_PART_MAIN);
+    lv_obj_set_style_pad_column(_ts_pill, 5, LV_PART_MAIN);
     lv_obj_add_event_cb(_ts_pill, ts_pill_cb, LV_EVENT_CLICKED, this);
 
     _ts_dot = lv_obj_create(_ts_pill);
@@ -491,7 +495,7 @@ void Jot::createUi(void)
         header, 40, 40, COL_CARD, COL_BORDER, LV_SYMBOL_SETTINGS,
         COL_TEXT, &lv_font_montserrat_20, gear_btn_cb, this);
     lv_obj_set_pos(_gear_btn, 432, 8);
-    lv_obj_set_ext_click_area(_gear_btn, 4);
+    lv_obj_set_ext_click_area(_gear_btn, 2);
 
     /* Active content area (y = 56..458, reserving bottom 22px for home swipe gesture) */
     _content = lv_obj_create(_root);
@@ -693,7 +697,7 @@ void Jot::updateTopStatus(void)
         case JOT_TS_CONNECTING:
         case JOT_TS_WAITING_WIFI:
             dot_col = COL_AMBER;
-            label = "Connecting...";
+            label = "Connecting";
             break;
         case JOT_TS_NEEDS_LOGIN:
             dot_col = COL_AMBER;
@@ -912,6 +916,19 @@ void Jot::buildIdleView(lv_obj_t *parent)
         lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, LV_PART_MAIN);
         _wave_bars[i] = bar;
     }
+
+    /* Quick-access Lists and BBot buttons flanking the circular record button */
+    lv_obj_t *lists_quick_btn = make_btn(
+        parent, 120, 52, 0x122A22, 0x2E7D5B, LV_SYMBOL_LIST "  Lists",
+        COL_GREEN, &lv_font_montserrat_16, lists_btn_cb, this);
+    lv_obj_set_pos(lists_quick_btn, 28, 262);
+    lv_obj_set_ext_click_area(lists_quick_btn, 4);
+
+    lv_obj_t *bot_quick_btn = make_btn(
+        parent, 120, 52, 0x13283A, 0x265475, "BBot",
+        COL_CYAN, &lv_font_montserrat_16, bot_btn_cb, this);
+    lv_obj_set_pos(bot_quick_btn, 332, 262);
+    lv_obj_set_ext_click_area(bot_quick_btn, 4);
 
     /* Circular record button (112x112 ring, 70x70 red dot) */
     lv_obj_t *rec_btn = lv_button_create(parent);

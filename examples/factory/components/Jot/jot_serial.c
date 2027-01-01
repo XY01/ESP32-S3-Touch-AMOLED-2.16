@@ -28,6 +28,7 @@ static const char *TAG = "jot_serial";
 
 static TaskHandle_t s_console_task = NULL;
 static atomic_bool s_health_task_active = false;
+static atomic_bool s_lists_task_active = false;
 static jot_serial_line_cb_t s_ext_handler = NULL;
 
 static void jot_serial_write(const char *text)
@@ -150,6 +151,63 @@ static void handle_health_check(void)
     }
 }
 
+static void jot_lists_task(void *arg)
+{
+    (void)arg;
+    jot_config_t *cfg = (jot_config_t *)heap_caps_calloc(1, sizeof(jot_config_t),
+                                                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!cfg) {
+        cfg = (jot_config_t *)calloc(1, sizeof(jot_config_t));
+    }
+    if (!cfg) {
+        jot_serial_reply("Jot lists error: out of memory\n");
+        atomic_store(&s_lists_task_active, false);
+        vTaskDelete(NULL);
+        return;
+    }
+
+    (void)jot_backend_get_stt_config(cfg);
+    int http_status = 0;
+    size_t body_len = 0;
+    size_t parsed_count = 0;
+    char schema[224] = {};
+    char err_msg[JOT_ERR_MSG_MAX] = {};
+
+    const esp_err_t err = jot_client_probe_lists(
+        cfg, &http_status, &body_len, schema, sizeof(schema),
+        &parsed_count, err_msg, sizeof(err_msg));
+    mbedtls_platform_zeroize(cfg, sizeof(*cfg));
+    free(cfg);
+
+    jot_serial_reply("=== Jot Lists Check ===\n");
+    jot_serial_reply("err=%s http=%d body_len=%u parsed=%u\n",
+                     esp_err_to_name(err), http_status,
+                     (unsigned)body_len, (unsigned)parsed_count);
+    if (schema[0]) {
+        jot_serial_reply("schema: %s\n", schema);
+    }
+    if (err_msg[0]) {
+        jot_serial_reply("detail: %s\n", err_msg);
+    }
+    jot_serial_reply("=======================\n");
+
+    atomic_store(&s_lists_task_active, false);
+    vTaskDelete(NULL);
+}
+
+static void handle_lists_check(void)
+{
+    bool expected = false;
+    if (!atomic_compare_exchange_strong(&s_lists_task_active, &expected, true)) {
+        jot_serial_reply("Jot lists check already running\n");
+        return;
+    }
+    if (xTaskCreate(jot_lists_task, "jot_lists_chk", 10240, NULL, 3, NULL) != pdPASS) {
+        atomic_store(&s_lists_task_active, false);
+        jot_serial_reply("Jot lists error: task create failed\n");
+    }
+}
+
 static void process_line(char *line)
 {
     if (!line) {
@@ -181,6 +239,8 @@ static void process_line(char *line)
         handle_token_status();
     } else if (strcasecmp(p, "jot_health") == 0) {
         handle_health_check();
+    } else if (strcasecmp(p, "jot_lists_check") == 0) {
+        handle_lists_check();
     } else if (strcasecmp(p, "jot_token") == 0) {
         if (*arg == '\0') {
             handle_token_status();

@@ -304,6 +304,16 @@ esp_err_t jot_client_get_lists(
     char *out_error,
     size_t out_error_size);
 
+esp_err_t jot_client_probe_lists(
+    const jot_config_t *cfg,
+    int *out_http_status,
+    size_t *out_body_len,
+    char *out_schema,
+    size_t out_schema_size,
+    size_t *out_parsed_count,
+    char *out_error,
+    size_t out_error_size);
+
 esp_err_t jot_client_get_list_detail(
     jot_client_t *client,
     const jot_config_t *cfg,
