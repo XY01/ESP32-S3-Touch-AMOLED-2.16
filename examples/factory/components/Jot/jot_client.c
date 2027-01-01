@@ -35,6 +35,8 @@ static const char *MEM_TAG = "jot_mem";
 #define JOT_HTTP_TX_BUF_SIZE        2048
 #define JOT_RESP_BUF_SIZE           (16 * 1024)
 #define JOT_BOT_RESP_BUF_SIZE       (64 * 1024)
+#define JOT_LISTS_RESP_BUF_SIZE     (32 * 1024)
+#define JOT_LIST_DETAIL_BUF_SIZE    (64 * 1024)
 #define JOT_UPLOAD_SLICE_BYTES      4096
 #define JOT_HTTP_TIMEOUT_MS         20000
 #define JOT_PEER_TIMEOUT_MS         15000
@@ -1937,4 +1939,278 @@ esp_err_t jot_client_bot_mark_read(
     }
     free(resp_buf);
     return err;
+}
+
+static bool parse_list_summary_obj(const cJSON *obj, jot_list_summary_t *out)
+{
+    if (!cJSON_IsObject(obj) || !out) {
+        return false;
+    }
+    memset(out, 0, sizeof(*out));
+    json_copy_id(obj, "id", out->id, sizeof(out->id));
+    if (!out->id[0]) {
+        return false;
+    }
+    json_copy_str(obj, "name", out->name, sizeof(out->name));
+    if (!out->name[0]) {
+        strlcpy(out->name, "(untitled)", sizeof(out->name));
+    }
+    json_copy_str(obj, "icon", out->icon, sizeof(out->icon));
+    json_copy_id(obj, "owner_id", out->owner_id, sizeof(out->owner_id));
+    out->family_default = json_copy_bool(obj, "family_default", false);
+    out->open_count = json_copy_int(obj, "open_count", 0);
+    out->done_count = json_copy_int(obj, "done_count", 0);
+    if (out->open_count < 0) {
+        out->open_count = 0;
+    }
+    if (out->done_count < 0) {
+        out->done_count = 0;
+    }
+    return true;
+}
+
+static bool parse_list_entry_obj(const cJSON *obj, jot_list_entry_t *out)
+{
+    if (!cJSON_IsObject(obj) || !out) {
+        return false;
+    }
+    memset(out, 0, sizeof(*out));
+    json_copy_id(obj, "id", out->id, sizeof(out->id));
+    if (!out->id[0]) {
+        return false;
+    }
+    json_copy_id(obj, "list_id", out->list_id, sizeof(out->list_id));
+    json_copy_str(obj, "text", out->text, sizeof(out->text));
+    json_copy_str(obj, "detail", out->detail, sizeof(out->detail));
+    out->done = json_copy_bool(obj, "done", false);
+    json_copy_str(obj, "done_by", out->done_by, sizeof(out->done_by));
+    json_copy_id(obj, "done_at", out->done_at, sizeof(out->done_at));
+    const cJSON *rank_item = cJSON_GetObjectItemCaseSensitive(obj, "rank");
+    if (rank_item && cJSON_IsNumber(rank_item)) {
+        out->rank = rank_item->valuedouble;
+    }
+    out->patch_pending = false;
+    return true;
+}
+
+esp_err_t jot_client_get_lists(
+    jot_client_t *client,
+    const jot_config_t *cfg,
+    const volatile bool *abort_flag,
+    jot_list_summary_t *out_lists,
+    size_t max_lists,
+    size_t *out_count,
+    int *out_http_status,
+    char *out_error,
+    size_t out_error_size)
+{
+    if (out_http_status) {
+        *out_http_status = 0;
+    }
+    if (out_count) {
+        *out_count = 0;
+    }
+    if (!client || !cfg || !out_lists || max_lists == 0) {
+        set_error(out_error, out_error_size, "Invalid lists request");
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    char *resp_buf = (char *)psram_malloc(JOT_LISTS_RESP_BUF_SIZE);
+    if (!resp_buf) {
+        set_error(out_error, out_error_size, "Out of memory");
+        return ESP_ERR_NO_MEM;
+    }
+
+    int status = 0;
+    esp_err_t err = execute_simple_request(
+        client, cfg, HTTP_METHOD_GET, "/api/lists", NULL, NULL, 0,
+        abort_flag, NULL, NULL, resp_buf, JOT_LISTS_RESP_BUF_SIZE,
+        &status, out_error, out_error_size);
+    if (out_http_status) {
+        *out_http_status = status;
+    }
+    if (err != ESP_OK) {
+        free(resp_buf);
+        return err;
+    }
+    if (status != 200) {
+        format_http_error(status, resp_buf, out_error, out_error_size);
+        free(resp_buf);
+        return ESP_FAIL;
+    }
+
+    cJSON *root = cJSON_Parse(resp_buf);
+    free(resp_buf);
+    if (!root) {
+        set_error(out_error, out_error_size, "Invalid lists JSON");
+        return ESP_FAIL;
+    }
+
+    const cJSON *items = cJSON_GetObjectItemCaseSensitive(root, "items");
+    size_t count = 0;
+    if (cJSON_IsArray(items)) {
+        const cJSON *item = NULL;
+        cJSON_ArrayForEach(item, items) {
+            if (count >= max_lists) {
+                break;
+            }
+            if (parse_list_summary_obj(item, &out_lists[count])) {
+                count++;
+            }
+        }
+    }
+    cJSON_Delete(root);
+    if (out_count) {
+        *out_count = count;
+    }
+    return ESP_OK;
+}
+
+esp_err_t jot_client_get_list_detail(
+    jot_client_t *client,
+    const jot_config_t *cfg,
+    const char *list_id,
+    const volatile bool *abort_flag,
+    jot_list_summary_t *out_summary,
+    jot_list_entry_t *out_entries,
+    size_t max_entries,
+    size_t *out_count,
+    int *out_http_status,
+    char *out_error,
+    size_t out_error_size)
+{
+    if (out_http_status) {
+        *out_http_status = 0;
+    }
+    if (out_count) {
+        *out_count = 0;
+    }
+    if (!client || !cfg || !is_safe_path_token(list_id)) {
+        set_error(out_error, out_error_size, "Invalid list ID");
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    char path[128];
+    snprintf(path, sizeof(path), "/api/lists/%s", list_id);
+
+    char *resp_buf = (char *)psram_malloc(JOT_LIST_DETAIL_BUF_SIZE);
+    if (!resp_buf) {
+        set_error(out_error, out_error_size, "Out of memory");
+        return ESP_ERR_NO_MEM;
+    }
+
+    int status = 0;
+    esp_err_t err = execute_simple_request(
+        client, cfg, HTTP_METHOD_GET, path, NULL, NULL, 0,
+        abort_flag, NULL, NULL, resp_buf, JOT_LIST_DETAIL_BUF_SIZE,
+        &status, out_error, out_error_size);
+    if (out_http_status) {
+        *out_http_status = status;
+    }
+    if (err != ESP_OK) {
+        free(resp_buf);
+        return err;
+    }
+    if (status != 200) {
+        format_http_error(status, resp_buf, out_error, out_error_size);
+        free(resp_buf);
+        return ESP_FAIL;
+    }
+
+    cJSON *root = cJSON_Parse(resp_buf);
+    free(resp_buf);
+    if (!root) {
+        set_error(out_error, out_error_size, "Invalid list detail JSON");
+        return ESP_FAIL;
+    }
+
+    if (out_summary) {
+        (void)parse_list_summary_obj(root, out_summary);
+    }
+
+    size_t count = 0;
+    const cJSON *entries = cJSON_GetObjectItemCaseSensitive(root, "entries");
+    if (cJSON_IsArray(entries) && out_entries && max_entries > 0) {
+        const cJSON *item = NULL;
+        cJSON_ArrayForEach(item, entries) {
+            if (count >= max_entries) {
+                break;
+            }
+            if (parse_list_entry_obj(item, &out_entries[count])) {
+                count++;
+            }
+        }
+    }
+    cJSON_Delete(root);
+    if (out_count) {
+        *out_count = count;
+    }
+    return ESP_OK;
+}
+
+esp_err_t jot_client_patch_entry_done(
+    jot_client_t *client,
+    const jot_config_t *cfg,
+    const char *entry_id,
+    bool done,
+    const volatile bool *abort_flag,
+    jot_list_entry_t *out_entry,
+    int *out_http_status,
+    char *out_error,
+    size_t out_error_size)
+{
+    if (out_http_status) {
+        *out_http_status = 0;
+    }
+    if (!client || !cfg || !is_safe_path_token(entry_id)) {
+        set_error(out_error, out_error_size, "Invalid entry ID");
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (out_entry) {
+        memset(out_entry, 0, sizeof(*out_entry));
+    }
+
+    char path[128];
+    snprintf(path, sizeof(path), "/api/entries/%s", entry_id);
+
+    const char *json_body = done ? "{\"done\":true}" : "{\"done\":false}";
+
+    char *resp_buf = (char *)psram_malloc(4096);
+    if (!resp_buf) {
+        set_error(out_error, out_error_size, "Out of memory");
+        return ESP_ERR_NO_MEM;
+    }
+
+    int status = 0;
+    esp_err_t err = execute_simple_request(
+        client, cfg, HTTP_METHOD_PATCH, path, "application/json",
+        json_body, strlen(json_body), abort_flag, NULL, NULL,
+        resp_buf, 4096, &status, out_error, out_error_size);
+    if (out_http_status) {
+        *out_http_status = status;
+    }
+    if (err != ESP_OK) {
+        free(resp_buf);
+        return err;
+    }
+    if (status != 200 && status != 204) {
+        format_http_error(status, resp_buf, out_error, out_error_size);
+        free(resp_buf);
+        return ESP_FAIL;
+    }
+
+    if (out_entry && resp_buf[0]) {
+        cJSON *root = cJSON_Parse(resp_buf);
+        if (root) {
+            if (!parse_list_entry_obj(root, out_entry)) {
+                const cJSON *entry_obj = cJSON_GetObjectItemCaseSensitive(root, "entry");
+                if (cJSON_IsObject(entry_obj)) {
+                    (void)parse_list_entry_obj(entry_obj, out_entry);
+                }
+            }
+            cJSON_Delete(root);
+        }
+    }
+    free(resp_buf);
+    return ESP_OK;
 }

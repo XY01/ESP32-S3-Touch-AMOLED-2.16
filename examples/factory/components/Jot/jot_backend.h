@@ -203,6 +203,36 @@ void jot_backend_bot_send_option(const char *question_id, const char *option_tex
 void jot_backend_bot_discard_draft(void);
 void jot_backend_bot_back_to_review(void);
 
+typedef struct {
+    bool active;
+    bool loading_lists;
+    bool lists_loaded_once;
+    uint32_t lists_rev;
+    uint16_t list_count;
+    char lists_error_msg[JOT_ERR_MSG_MAX];
+
+    bool in_detail;
+    char active_list_id[JOT_ID_MAX];
+    jot_list_summary_t active_list;
+    bool loading_detail;
+    bool detail_loaded_once;
+    uint32_t entries_rev;
+    uint16_t entry_count;
+    uint16_t pending_patch_count;
+    char detail_error_msg[JOT_ERR_MSG_MAX];
+} jot_lists_snapshot_t;
+
+void jot_backend_lists_open(void);
+void jot_backend_lists_close(void);
+void jot_backend_lists_refresh(void);
+void jot_backend_lists_open_detail(const char *list_id);
+void jot_backend_lists_close_detail(void);
+void jot_backend_lists_refresh_detail(void);
+void jot_backend_lists_set_entry_done(const char *entry_id, bool done);
+void jot_backend_lists_get_snapshot(jot_lists_snapshot_t *out);
+size_t jot_backend_lists_get_summaries(jot_list_summary_t *out, size_t max_lists);
+size_t jot_backend_lists_get_entries(jot_list_entry_t *out, size_t max_entries);
+
 typedef bool (*jot_serial_line_cb_t)(const char *cmd, const char *arg, void (*reply_fn)(const char *));
 
 esp_err_t jot_serial_console_start(void);

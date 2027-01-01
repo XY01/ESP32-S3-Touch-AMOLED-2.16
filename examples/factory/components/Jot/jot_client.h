@@ -34,6 +34,13 @@ extern "C" {
 #define JOT_BOT_OPT_MAX     64
 #define JOT_BOT_MAX_OPTIONS 6
 
+#define JOT_LIST_NAME_MAX     64
+#define JOT_LIST_ICON_MAX     32
+#define JOT_ENTRY_TEXT_MAX    256
+#define JOT_ENTRY_DETAIL_MAX  256
+#define JOT_LIST_MAX_LISTS    32
+#define JOT_LIST_MAX_ENTRIES  120
+
 typedef struct {
     char token[JOT_TOKEN_MAX];
     char host[JOT_HOST_MAX];
@@ -260,6 +267,63 @@ esp_err_t jot_client_bot_mark_read(
     jot_client_t *client,
     const jot_config_t *cfg,
     const volatile bool *abort_flag,
+    int *out_http_status,
+    char *out_error,
+    size_t out_error_size);
+
+typedef struct {
+    char id[JOT_ID_MAX];
+    char name[JOT_LIST_NAME_MAX];
+    char icon[JOT_LIST_ICON_MAX];
+    char owner_id[JOT_ID_MAX];
+    bool family_default;
+    int open_count;
+    int done_count;
+} jot_list_summary_t;
+
+typedef struct {
+    char id[JOT_ID_MAX];
+    char list_id[JOT_ID_MAX];
+    char text[JOT_ENTRY_TEXT_MAX];
+    char detail[JOT_ENTRY_DETAIL_MAX];
+    bool done;
+    char done_by[JOT_BOT_NAME_MAX];
+    char done_at[JOT_BOT_AT_MAX];
+    double rank;
+    bool patch_pending;
+} jot_list_entry_t;
+
+esp_err_t jot_client_get_lists(
+    jot_client_t *client,
+    const jot_config_t *cfg,
+    const volatile bool *abort_flag,
+    jot_list_summary_t *out_lists,
+    size_t max_lists,
+    size_t *out_count,
+    int *out_http_status,
+    char *out_error,
+    size_t out_error_size);
+
+esp_err_t jot_client_get_list_detail(
+    jot_client_t *client,
+    const jot_config_t *cfg,
+    const char *list_id,
+    const volatile bool *abort_flag,
+    jot_list_summary_t *out_summary,
+    jot_list_entry_t *out_entries,
+    size_t max_entries,
+    size_t *out_count,
+    int *out_http_status,
+    char *out_error,
+    size_t out_error_size);
+
+esp_err_t jot_client_patch_entry_done(
+    jot_client_t *client,
+    const jot_config_t *cfg,
+    const char *entry_id,
+    bool done,
+    const volatile bool *abort_flag,
+    jot_list_entry_t *out_entry,
     int *out_http_status,
     char *out_error,
     size_t out_error_size);

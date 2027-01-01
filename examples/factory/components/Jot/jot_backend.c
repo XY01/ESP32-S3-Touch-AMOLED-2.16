@@ -92,6 +92,9 @@ typedef enum {
     CMD_BOT_RETRY_TRANSCRIBE,
     CMD_BOT_SEND_MESSAGE,
     CMD_BOT_CLOSE,
+    CMD_LISTS_FETCH,
+    CMD_LISTS_FETCH_DETAIL,
+    CMD_LISTS_PATCH_ENTRY,
     CMD_EXIT,
 } jot_cmd_type_t;
 
@@ -145,6 +148,25 @@ static atomic_bool s_bot_rec_active = false;
 static char s_bot_opt_reply_to[JOT_ID_MAX];
 static char s_bot_opt_body[JOT_BOT_OPT_MAX];
 static char s_bot_send_draft_reply_to[JOT_ID_MAX];
+
+#define JOT_LIST_PATCH_Q_MAX 24
+
+typedef struct {
+    char list_id[JOT_ID_MAX];
+    char entry_id[JOT_ID_MAX];
+    bool target_done;
+    bool prev_done;
+} jot_list_patch_op_t;
+
+static jot_lists_snapshot_t *s_lists_snap = NULL;
+static jot_list_summary_t *s_lists = NULL;
+static size_t s_list_count = 0;
+static jot_list_entry_t *s_list_entries = NULL;
+static size_t s_list_entry_count = 0;
+static jot_list_patch_op_t *s_list_patch_q = NULL;
+static size_t s_list_patch_head = 0;
+static size_t s_list_patch_count = 0;
+static char s_list_detail_req_id[JOT_ID_MAX];
 
 static void log_mem(const char *phase)
 {
@@ -2268,6 +2290,391 @@ static void do_bot_send_message(bool is_option)
     }
 }
 
+static bool ensure_lists_alloc_locked(void)
+{
+    if (!s_lists_snap) {
+        s_lists_snap = (jot_lists_snapshot_t *)heap_caps_calloc(
+            1, sizeof(jot_lists_snapshot_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!s_lists_snap) {
+            s_lists_snap = (jot_lists_snapshot_t *)calloc(1, sizeof(jot_lists_snapshot_t));
+        }
+    }
+    if (!s_lists) {
+        s_lists = (jot_list_summary_t *)heap_caps_calloc(
+            JOT_LIST_MAX_LISTS, sizeof(jot_list_summary_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!s_lists) {
+            s_lists = (jot_list_summary_t *)calloc(JOT_LIST_MAX_LISTS, sizeof(jot_list_summary_t));
+        }
+    }
+    if (!s_list_entries) {
+        s_list_entries = (jot_list_entry_t *)heap_caps_calloc(
+            JOT_LIST_MAX_ENTRIES, sizeof(jot_list_entry_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!s_list_entries) {
+            s_list_entries = (jot_list_entry_t *)calloc(JOT_LIST_MAX_ENTRIES, sizeof(jot_list_entry_t));
+        }
+    }
+    if (!s_list_patch_q) {
+        s_list_patch_q = (jot_list_patch_op_t *)heap_caps_calloc(
+            JOT_LIST_PATCH_Q_MAX, sizeof(jot_list_patch_op_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!s_list_patch_q) {
+            s_list_patch_q = (jot_list_patch_op_t *)calloc(JOT_LIST_PATCH_Q_MAX, sizeof(jot_list_patch_op_t));
+        }
+    }
+    return s_lists_snap != NULL && s_lists != NULL &&
+           s_list_entries != NULL && s_list_patch_q != NULL;
+}
+
+static bool has_pending_patch_for_entry_locked(const char *entry_id)
+{
+    if (!s_list_patch_q || !entry_id || !entry_id[0]) {
+        return false;
+    }
+    for (size_t i = 0; i < s_list_patch_count; ++i) {
+        const size_t idx = (s_list_patch_head + i) % JOT_LIST_PATCH_Q_MAX;
+        if (strcmp(s_list_patch_q[idx].entry_id, entry_id) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static int find_list_entry_locked(const char *entry_id)
+{
+    if (!s_list_entries || !entry_id || !entry_id[0]) {
+        return -1;
+    }
+    for (size_t i = 0; i < s_list_entry_count; ++i) {
+        if (strcmp(s_list_entries[i].id, entry_id) == 0) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+static void reposition_toggled_entry_locked(int idx, bool new_done)
+{
+    if (!s_list_entries || idx < 0 || (size_t)idx >= s_list_entry_count) {
+        return;
+    }
+    jot_list_entry_t tmp = s_list_entries[idx];
+    /* Remove from current position */
+    if ((size_t)idx + 1 < s_list_entry_count) {
+        memmove(&s_list_entries[idx], &s_list_entries[idx + 1],
+                (s_list_entry_count - (size_t)idx - 1) * sizeof(jot_list_entry_t));
+    }
+    /* Find insertion point: first checked entry (for done=true, goes to top of Done;
+     * for done=false, goes to bottom of unchecked). */
+    size_t insert_at = s_list_entry_count - 1;
+    for (size_t i = 0; i < s_list_entry_count - 1; ++i) {
+        if (s_list_entries[i].done) {
+            insert_at = i;
+            break;
+        }
+    }
+    (void)new_done;
+    if (insert_at < s_list_entry_count - 1) {
+        memmove(&s_list_entries[insert_at + 1], &s_list_entries[insert_at],
+                (s_list_entry_count - 1 - insert_at) * sizeof(jot_list_entry_t));
+    }
+    s_list_entries[insert_at] = tmp;
+}
+
+static void sync_active_list_counts_locked(void)
+{
+    if (!s_lists_snap || !s_list_entries) {
+        return;
+    }
+    int open_cnt = 0;
+    int done_cnt = 0;
+    for (size_t i = 0; i < s_list_entry_count; ++i) {
+        if (s_list_entries[i].done) {
+            done_cnt++;
+        } else {
+            open_cnt++;
+        }
+    }
+    s_lists_snap->active_list.open_count = open_cnt;
+    s_lists_snap->active_list.done_count = done_cnt;
+    s_lists_snap->entry_count = (uint16_t)s_list_entry_count;
+    if (s_lists && s_lists_snap->active_list_id[0]) {
+        for (size_t i = 0; i < s_list_count; ++i) {
+            if (strcmp(s_lists[i].id, s_lists_snap->active_list_id) == 0) {
+                s_lists[i].open_count = open_cnt;
+                s_lists[i].done_count = done_cnt;
+                break;
+            }
+        }
+    }
+}
+
+static void do_lists_fetch(void)
+{
+    jot_config_t cfg;
+    if (!prepare_history_net(&cfg)) {
+        lock_state();
+        if (s_lists_snap) {
+            s_lists_snap->loading_lists = false;
+            strlcpy(s_lists_snap->lists_error_msg, "Network or token unavailable",
+                    sizeof(s_lists_snap->lists_error_msg));
+            s_lists_snap->lists_rev++;
+        }
+        unlock_state();
+        return;
+    }
+
+    lock_state();
+    if (!ensure_lists_alloc_locked()) {
+        unlock_state();
+        mbedtls_platform_zeroize(&cfg, sizeof(cfg));
+        return;
+    }
+    s_lists_snap->loading_lists = true;
+    s_lists_snap->lists_error_msg[0] = '\0';
+    s_lists_snap->lists_rev++;
+    unlock_state();
+
+    jot_list_summary_t *tmp = (jot_list_summary_t *)heap_caps_calloc(
+        JOT_LIST_MAX_LISTS, sizeof(jot_list_summary_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!tmp) {
+        tmp = (jot_list_summary_t *)calloc(JOT_LIST_MAX_LISTS, sizeof(jot_list_summary_t));
+    }
+    if (!tmp) {
+        mbedtls_platform_zeroize(&cfg, sizeof(cfg));
+        lock_state();
+        if (s_lists_snap) {
+            s_lists_snap->loading_lists = false;
+            strlcpy(s_lists_snap->lists_error_msg, "Out of memory",
+                    sizeof(s_lists_snap->lists_error_msg));
+            s_lists_snap->lists_rev++;
+        }
+        unlock_state();
+        return;
+    }
+
+    size_t count = 0;
+    int status = 0;
+    char err_msg[JOT_ERR_MSG_MAX] = {};
+    esp_err_t err = jot_client_get_lists(
+        s_client, &cfg, &s_abort_op_req, tmp, JOT_LIST_MAX_LISTS,
+        &count, &status, err_msg, sizeof(err_msg));
+    mbedtls_platform_zeroize(&cfg, sizeof(cfg));
+
+    lock_state();
+    if (s_lists_snap && s_lists) {
+        s_lists_snap->loading_lists = false;
+        if (err == ESP_OK) {
+            memcpy(s_lists, tmp, count * sizeof(jot_list_summary_t));
+            s_list_count = count;
+            s_lists_snap->list_count = (uint16_t)count;
+            s_lists_snap->lists_loaded_once = true;
+            s_lists_snap->lists_error_msg[0] = '\0';
+        } else if (!s_abort_op_req) {
+            strlcpy(s_lists_snap->lists_error_msg,
+                    err_msg[0] ? err_msg : "Failed loading lists",
+                    sizeof(s_lists_snap->lists_error_msg));
+        }
+        s_lists_snap->lists_rev++;
+    }
+    unlock_state();
+    free(tmp);
+}
+
+static void do_lists_fetch_detail(void)
+{
+    char target_id[JOT_ID_MAX] = {};
+    lock_state();
+    strlcpy(target_id, s_list_detail_req_id, sizeof(target_id));
+    unlock_state();
+    if (!target_id[0]) {
+        return;
+    }
+
+    jot_config_t cfg;
+    if (!prepare_history_net(&cfg)) {
+        lock_state();
+        if (s_lists_snap && strcmp(s_lists_snap->active_list_id, target_id) == 0) {
+            s_lists_snap->loading_detail = false;
+            strlcpy(s_lists_snap->detail_error_msg, "Network or token unavailable",
+                    sizeof(s_lists_snap->detail_error_msg));
+            s_lists_snap->entries_rev++;
+        }
+        unlock_state();
+        return;
+    }
+
+    lock_state();
+    if (!ensure_lists_alloc_locked()) {
+        unlock_state();
+        mbedtls_platform_zeroize(&cfg, sizeof(cfg));
+        return;
+    }
+    if (strcmp(s_lists_snap->active_list_id, target_id) == 0) {
+        s_lists_snap->loading_detail = true;
+        s_lists_snap->detail_error_msg[0] = '\0';
+        s_lists_snap->entries_rev++;
+    }
+    unlock_state();
+
+    jot_list_entry_t *tmp = (jot_list_entry_t *)heap_caps_calloc(
+        JOT_LIST_MAX_ENTRIES, sizeof(jot_list_entry_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!tmp) {
+        tmp = (jot_list_entry_t *)calloc(JOT_LIST_MAX_ENTRIES, sizeof(jot_list_entry_t));
+    }
+    if (!tmp) {
+        mbedtls_platform_zeroize(&cfg, sizeof(cfg));
+        lock_state();
+        if (s_lists_snap && strcmp(s_lists_snap->active_list_id, target_id) == 0) {
+            s_lists_snap->loading_detail = false;
+            strlcpy(s_lists_snap->detail_error_msg, "Out of memory",
+                    sizeof(s_lists_snap->detail_error_msg));
+            s_lists_snap->entries_rev++;
+        }
+        unlock_state();
+        return;
+    }
+
+    jot_list_summary_t summary;
+    memset(&summary, 0, sizeof(summary));
+    size_t count = 0;
+    int status = 0;
+    char err_msg[JOT_ERR_MSG_MAX] = {};
+    esp_err_t err = jot_client_get_list_detail(
+        s_client, &cfg, target_id, &s_abort_op_req, &summary,
+        tmp, JOT_LIST_MAX_ENTRIES, &count, &status, err_msg, sizeof(err_msg));
+    mbedtls_platform_zeroize(&cfg, sizeof(cfg));
+
+    lock_state();
+    if (s_lists_snap && s_list_entries &&
+            strcmp(s_lists_snap->active_list_id, target_id) == 0) {
+        s_lists_snap->loading_detail = false;
+        if (err == ESP_OK) {
+            memcpy(s_list_entries, tmp, count * sizeof(jot_list_entry_t));
+            s_list_entry_count = count;
+            if (summary.id[0]) {
+                s_lists_snap->active_list = summary;
+            }
+            s_lists_snap->entry_count = (uint16_t)count;
+            s_lists_snap->detail_loaded_once = true;
+            s_lists_snap->detail_error_msg[0] = '\0';
+            if (s_lists && summary.id[0]) {
+                for (size_t i = 0; i < s_list_count; ++i) {
+                    if (strcmp(s_lists[i].id, summary.id) == 0) {
+                        s_lists[i] = summary;
+                        break;
+                    }
+                }
+            }
+            /* Re-apply any still-pending local PATCH overrides so UI doesn't flicker. */
+            for (size_t i = 0; i < s_list_patch_count; ++i) {
+                const size_t qidx = (s_list_patch_head + i) % JOT_LIST_PATCH_Q_MAX;
+                const jot_list_patch_op_t *op = &s_list_patch_q[qidx];
+                if (strcmp(op->list_id, target_id) == 0) {
+                    const int eidx = find_list_entry_locked(op->entry_id);
+                    if (eidx >= 0) {
+                        s_list_entries[eidx].done = op->target_done;
+                        s_list_entries[eidx].patch_pending = true;
+                    }
+                }
+            }
+            if (s_list_patch_count > 0) {
+                sync_active_list_counts_locked();
+            }
+            s_lists_snap->lists_rev++;
+        } else if (!s_abort_op_req) {
+            strlcpy(s_lists_snap->detail_error_msg,
+                    err_msg[0] ? err_msg : "Failed loading list",
+                    sizeof(s_lists_snap->detail_error_msg));
+        }
+        s_lists_snap->entries_rev++;
+    }
+    unlock_state();
+    free(tmp);
+}
+
+static void enqueue_cmd(jot_cmd_type_t type, uint8_t index);
+
+static void do_lists_patch_one(void)
+{
+    jot_list_patch_op_t op;
+    bool have_op = false;
+    lock_state();
+    if (s_list_patch_q && s_list_patch_count > 0) {
+        op = s_list_patch_q[s_list_patch_head];
+        s_list_patch_head = (s_list_patch_head + 1) % JOT_LIST_PATCH_Q_MAX;
+        s_list_patch_count--;
+        have_op = true;
+    }
+    unlock_state();
+    if (!have_op) {
+        return;
+    }
+
+    jot_config_t cfg;
+    char err_msg[JOT_ERR_MSG_MAX] = {};
+    int status = 0;
+    jot_list_entry_t updated;
+    memset(&updated, 0, sizeof(updated));
+    esp_err_t err = ESP_FAIL;
+
+    if (!prepare_history_net(&cfg)) {
+        strlcpy(err_msg, "Network or token unavailable", sizeof(err_msg));
+        err = ESP_FAIL;
+    } else {
+        /* Pass NULL abort_flag so closing the overlay never drops Brad's check/uncheck. */
+        err = jot_client_patch_entry_done(
+            s_client, &cfg, op.entry_id, op.target_done, NULL,
+            &updated, &status, err_msg, sizeof(err_msg));
+        mbedtls_platform_zeroize(&cfg, sizeof(cfg));
+    }
+
+    bool more_queued = false;
+    lock_state();
+    if (s_lists_snap) {
+        const bool has_more_for_entry = has_pending_patch_for_entry_locked(op.entry_id);
+        const bool same_list = (strcmp(s_lists_snap->active_list_id, op.list_id) == 0);
+        const int eidx = same_list ? find_list_entry_locked(op.entry_id) : -1;
+
+        if (err == ESP_OK) {
+            if (eidx >= 0 && !has_more_for_entry) {
+                if (updated.id[0]) {
+                    s_list_entries[eidx] = updated;
+                } else {
+                    s_list_entries[eidx].done = op.target_done;
+                }
+                s_list_entries[eidx].patch_pending = false;
+                sync_active_list_counts_locked();
+                s_lists_snap->entries_rev++;
+                s_lists_snap->lists_rev++;
+            }
+            if (same_list && !has_more_for_entry) {
+                s_lists_snap->detail_error_msg[0] = '\0';
+            }
+        } else {
+            const char *msg = err_msg[0] ? err_msg : "Failed updating item";
+            if (eidx >= 0 && !has_more_for_entry) {
+                s_list_entries[eidx].done = op.prev_done;
+                s_list_entries[eidx].patch_pending = false;
+                reposition_toggled_entry_locked(eidx, op.prev_done);
+                sync_active_list_counts_locked();
+            }
+            if (same_list) {
+                strlcpy(s_lists_snap->detail_error_msg, msg,
+                        sizeof(s_lists_snap->detail_error_msg));
+            }
+            post_notice_locked(msg, true);
+            s_lists_snap->entries_rev++;
+            s_lists_snap->lists_rev++;
+        }
+        s_lists_snap->pending_patch_count = (uint16_t)s_list_patch_count;
+        more_queued = (s_list_patch_count > 0);
+    }
+    unlock_state();
+
+    if (more_queued) {
+        enqueue_cmd(CMD_LISTS_PATCH_ENTRY, 0);
+    }
+}
+
 static void jot_worker_task(void *arg)
 {
     (void)arg;
@@ -2348,6 +2755,15 @@ static void jot_worker_task(void *arg)
             jot_client_close(s_client);
             free_wav_buffer();
             break;
+        case CMD_LISTS_FETCH:
+            do_lists_fetch();
+            break;
+        case CMD_LISTS_FETCH_DETAIL:
+            do_lists_fetch_detail();
+            break;
+        case CMD_LISTS_PATCH_ENTRY:
+            do_lists_patch_one();
+            break;
         default:
             break;
         }
@@ -2388,7 +2804,7 @@ esp_err_t jot_backend_start(void)
         s_mutex = xSemaphoreCreateMutex();
     }
     if (!s_cmd_queue) {
-        s_cmd_queue = xQueueCreate(16, sizeof(jot_cmd_t));
+        s_cmd_queue = xQueueCreate(24, sizeof(jot_cmd_t));
     }
     if (!s_events) {
         s_events = xEventGroupCreate();
@@ -2471,6 +2887,19 @@ void jot_backend_stop(void)
     s_bot_oldest_at[0] = '\0';
     s_bot_prev_unread = -1;
     s_bot_prev_open_turns = 0;
+    free(s_lists_snap);
+    s_lists_snap = NULL;
+    free(s_lists);
+    s_lists = NULL;
+    s_list_count = 0;
+    free(s_list_entries);
+    s_list_entries = NULL;
+    s_list_entry_count = 0;
+    free(s_list_patch_q);
+    s_list_patch_q = NULL;
+    s_list_patch_head = 0;
+    s_list_patch_count = 0;
+    s_list_detail_req_id[0] = '\0';
     unlock_state();
     atomic_store(&s_bot_poll_queued, false);
     atomic_store(&s_bot_rec_active, false);
@@ -3077,6 +3506,202 @@ void jot_backend_bot_back_to_review(void)
         set_bot_composer_locked(JOT_BOT_UI_REVIEW);
     }
     unlock_state();
+}
+
+void jot_backend_lists_open(void)
+{
+    lock_state();
+    if (!ensure_lists_alloc_locked()) {
+        unlock_state();
+        return;
+    }
+    s_lists_snap->active = true;
+    s_lists_snap->in_detail = false;
+    s_lists_snap->active_list_id[0] = '\0';
+    s_lists_snap->lists_error_msg[0] = '\0';
+    s_lists_snap->detail_error_msg[0] = '\0';
+    s_lists_snap->lists_rev++;
+    s_lists_snap->entries_rev++;
+    unlock_state();
+
+    s_abort_op_req = false;
+    enqueue_cmd(CMD_LISTS_FETCH, 0);
+}
+
+void jot_backend_lists_close(void)
+{
+    lock_state();
+    if (s_lists_snap) {
+        s_lists_snap->active = false;
+        s_lists_snap->in_detail = false;
+        s_lists_snap->loading_lists = false;
+        s_lists_snap->loading_detail = false;
+    }
+    unlock_state();
+}
+
+void jot_backend_lists_refresh(void)
+{
+    s_abort_op_req = false;
+    enqueue_cmd(CMD_LISTS_FETCH, 0);
+}
+
+void jot_backend_lists_open_detail(const char *list_id)
+{
+    if (!list_id || !list_id[0]) {
+        return;
+    }
+    lock_state();
+    if (!ensure_lists_alloc_locked()) {
+        unlock_state();
+        return;
+    }
+    s_lists_snap->in_detail = true;
+    strlcpy(s_lists_snap->active_list_id, list_id, sizeof(s_lists_snap->active_list_id));
+    strlcpy(s_list_detail_req_id, list_id, sizeof(s_list_detail_req_id));
+    memset(&s_lists_snap->active_list, 0, sizeof(s_lists_snap->active_list));
+    if (s_lists) {
+        for (size_t i = 0; i < s_list_count; ++i) {
+            if (strcmp(s_lists[i].id, list_id) == 0) {
+                s_lists_snap->active_list = s_lists[i];
+                break;
+            }
+        }
+    }
+    s_list_entry_count = 0;
+    s_lists_snap->entry_count = 0;
+    s_lists_snap->detail_loaded_once = false;
+    s_lists_snap->loading_detail = true;
+    s_lists_snap->detail_error_msg[0] = '\0';
+    s_lists_snap->entries_rev++;
+    unlock_state();
+
+    s_abort_op_req = false;
+    enqueue_cmd(CMD_LISTS_FETCH_DETAIL, 0);
+}
+
+void jot_backend_lists_close_detail(void)
+{
+    lock_state();
+    if (s_lists_snap) {
+        s_lists_snap->in_detail = false;
+        s_lists_snap->active_list_id[0] = '\0';
+        s_lists_snap->loading_detail = false;
+        s_lists_snap->detail_error_msg[0] = '\0';
+        s_lists_snap->entries_rev++;
+        s_lists_snap->lists_rev++;
+    }
+    unlock_state();
+}
+
+void jot_backend_lists_refresh_detail(void)
+{
+    bool has_id = false;
+    lock_state();
+    if (s_lists_snap && s_lists_snap->in_detail && s_lists_snap->active_list_id[0]) {
+        strlcpy(s_list_detail_req_id, s_lists_snap->active_list_id, sizeof(s_list_detail_req_id));
+        has_id = true;
+    }
+    unlock_state();
+    if (has_id) {
+        s_abort_op_req = false;
+        enqueue_cmd(CMD_LISTS_FETCH_DETAIL, 0);
+    }
+}
+
+void jot_backend_lists_set_entry_done(const char *entry_id, bool done)
+{
+    if (!entry_id || !entry_id[0]) {
+        return;
+    }
+    bool need_enqueue = false;
+    lock_state();
+    if (!ensure_lists_alloc_locked() || !s_lists_snap->in_detail) {
+        unlock_state();
+        return;
+    }
+    const int eidx = find_list_entry_locked(entry_id);
+    if (eidx < 0) {
+        unlock_state();
+        return;
+    }
+    const bool prev_done = s_list_entries[eidx].done;
+    if (prev_done == done) {
+        unlock_state();
+        return;
+    }
+    if (s_list_patch_count >= JOT_LIST_PATCH_Q_MAX) {
+        post_notice_locked("Too many pending updates - wait a moment", true);
+        unlock_state();
+        return;
+    }
+
+    const size_t tail = (s_list_patch_head + s_list_patch_count) % JOT_LIST_PATCH_Q_MAX;
+    jot_list_patch_op_t *op = &s_list_patch_q[tail];
+    strlcpy(op->list_id, s_lists_snap->active_list_id, sizeof(op->list_id));
+    strlcpy(op->entry_id, entry_id, sizeof(op->entry_id));
+    op->target_done = done;
+    op->prev_done = prev_done;
+    need_enqueue = (s_list_patch_count == 0);
+    s_list_patch_count++;
+
+    s_list_entries[eidx].done = done;
+    s_list_entries[eidx].patch_pending = true;
+    reposition_toggled_entry_locked(eidx, done);
+    sync_active_list_counts_locked();
+    s_lists_snap->pending_patch_count = (uint16_t)s_list_patch_count;
+    s_lists_snap->detail_error_msg[0] = '\0';
+    s_lists_snap->entries_rev++;
+    s_lists_snap->lists_rev++;
+    unlock_state();
+
+    if (need_enqueue) {
+        enqueue_cmd(CMD_LISTS_PATCH_ENTRY, 0);
+    }
+}
+
+void jot_backend_lists_get_snapshot(jot_lists_snapshot_t *out)
+{
+    if (!out) {
+        return;
+    }
+    lock_state();
+    if (s_lists_snap) {
+        *out = *s_lists_snap;
+    } else {
+        memset(out, 0, sizeof(*out));
+    }
+    unlock_state();
+}
+
+size_t jot_backend_lists_get_summaries(jot_list_summary_t *out, size_t max_lists)
+{
+    if (!out || max_lists == 0) {
+        return 0;
+    }
+    size_t n = 0;
+    lock_state();
+    if (s_lists && s_list_count > 0) {
+        n = s_list_count < max_lists ? s_list_count : max_lists;
+        memcpy(out, s_lists, n * sizeof(jot_list_summary_t));
+    }
+    unlock_state();
+    return n;
+}
+
+size_t jot_backend_lists_get_entries(jot_list_entry_t *out, size_t max_entries)
+{
+    if (!out || max_entries == 0) {
+        return 0;
+    }
+    size_t n = 0;
+    lock_state();
+    if (s_list_entries && s_list_entry_count > 0) {
+        n = s_list_entry_count < max_entries ? s_list_entry_count : max_entries;
+        memcpy(out, s_list_entries, n * sizeof(jot_list_entry_t));
+    }
+    unlock_state();
+    return n;
 }
 
 bool jot_backend_is_active(void)

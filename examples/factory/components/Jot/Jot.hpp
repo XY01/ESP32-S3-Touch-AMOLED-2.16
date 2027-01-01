@@ -57,6 +57,22 @@ private:
         uint8_t opt_count;
     };
 
+    struct ListsRenderedRow {
+        char id[JOT_ID_MAX];
+        uint32_t hash;
+        int16_t y;
+        lv_obj_t *row;
+    };
+
+    struct EntryRenderedRow {
+        char id[JOT_ID_MAX];
+        uint32_t hash;
+        int16_t y;
+        int16_t h;
+        bool done;
+        lv_obj_t *row;
+    };
+
     enum class KbMode : uint8_t {
         None = 0,
         Token,
@@ -73,6 +89,8 @@ private:
     lv_obj_t *_back_btn = nullptr;
     lv_obj_t *_bot_btn = nullptr;
     lv_obj_t *_bot_btn_label = nullptr;
+    lv_obj_t *_lists_btn = nullptr;
+    lv_obj_t *_lists_btn_label = nullptr;
     lv_obj_t *_recent_btn = nullptr;
     lv_obj_t *_recent_btn_label = nullptr;
     lv_obj_t *_ts_pill = nullptr;
@@ -161,6 +179,40 @@ private:
     uint32_t _bot_last_poll_tick = 0;
     int _last_bot_badge_key = -999;
 
+    /* Lists overlay */
+    lv_obj_t *_lists_overlay = nullptr;
+    lv_obj_t *_lists_title_label = nullptr;
+    lv_obj_t *_lists_subtitle_label = nullptr;
+    lv_obj_t *_lists_refresh_btn = nullptr;
+    lv_obj_t *_lists_list_scroll = nullptr;
+    lv_obj_t *_lists_status_card = nullptr;
+    lv_obj_t *_lists_status_lbl = nullptr;
+    lv_obj_t *_lists_status_retry = nullptr;
+    lv_obj_t *_lists_detail_scroll = nullptr;
+    lv_obj_t *_lists_detail_status_card = nullptr;
+    lv_obj_t *_lists_detail_status_lbl = nullptr;
+    lv_obj_t *_lists_detail_status_retry = nullptr;
+    lv_obj_t *_lists_detail_err_card = nullptr;
+    lv_obj_t *_lists_detail_err_lbl = nullptr;
+    lv_obj_t *_lists_all_done_card = nullptr;
+    lv_obj_t *_lists_done_toggle_btn = nullptr;
+    lv_obj_t *_lists_done_toggle_lbl = nullptr;
+    jot_lists_snapshot_t *_lists_snap = nullptr;
+    jot_list_summary_t *_lists_summaries = nullptr;
+    size_t _lists_summary_count = 0;
+    jot_list_entry_t *_list_entries = nullptr;
+    size_t _list_entry_count = 0;
+    ListsRenderedRow *_lists_rows = nullptr;
+    size_t _lists_row_count = 0;
+    EntryRenderedRow *_entry_rows = nullptr;
+    size_t _entry_row_count = 0;
+    bool _lists_show_done = false;
+    bool _lists_rendered_once = false;
+    bool _lists_rendered_in_detail = false;
+    uint32_t _lists_rendered_lists_rev = 0;
+    uint32_t _lists_rendered_entries_rev = 0;
+    uint32_t _lists_last_snap_tick = 0;
+
     /* Keyboard overlay */
     lv_obj_t *_kb_overlay = nullptr;
     lv_obj_t *_kb_title = nullptr;
@@ -218,6 +270,16 @@ private:
     void rebuildBotComposer(const jot_bot_snapshot_t &bsnap);
     void updateBotLiveWidgets(const jot_bot_snapshot_t &bsnap);
 
+    void showListsView(void);
+    void hideListsView(void);
+    void updateListsHeader(const jot_lists_snapshot_t &lsnap);
+    void syncListsSummaries(const jot_lists_snapshot_t &lsnap);
+    void clearListsSummaryRows(void);
+    ListsRenderedRow createListsSummaryRow(const jot_list_summary_t &s);
+    void syncListEntries(const jot_lists_snapshot_t &lsnap);
+    void clearListEntryRows(void);
+    EntryRenderedRow createListEntryRow(const jot_list_entry_t &e);
+
     void showKeyboard(KbMode mode, const char *title, const char *initial, bool multiline);
     void hideKeyboard(void);
     void submitKeyboard(void);
@@ -243,6 +305,12 @@ private:
     static void bot_discard_draft_cb(lv_event_t *e);
     static void bot_back_review_cb(lv_event_t *e);
     static void bot_edit_draft_cb(lv_event_t *e);
+    static void lists_btn_cb(lv_event_t *e);
+    static void lists_back_cb(lv_event_t *e);
+    static void lists_refresh_cb(lv_event_t *e);
+    static void lists_select_cb(lv_event_t *e);
+    static void lists_done_toggle_cb(lv_event_t *e);
+    static void lists_entry_tap_cb(lv_event_t *e);
     static void recent_btn_cb(lv_event_t *e);
     static void ts_pill_cb(lv_event_t *e);
     static void gear_btn_cb(lv_event_t *e);
