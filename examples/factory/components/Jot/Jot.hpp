@@ -38,6 +38,7 @@ private:
     static constexpr size_t BOT_WINDOW_STEP = 10;
     static constexpr size_t BOT_PREVIEW_MAX_BYTES = 220;
     static constexpr uint32_t UI_REFRESH_MS = 50;
+    static constexpr uint32_t LIST_ARM_TIMEOUT_MS = 3500;
 
     struct BotRenderedItem {
         char id[JOT_ID_MAX];
@@ -70,7 +71,9 @@ private:
         int16_t y;
         int16_t h;
         bool done;
+        bool armed;
         lv_obj_t *row;
+        lv_obj_t *chk;
     };
 
     enum class KbMode : uint8_t {
@@ -197,6 +200,11 @@ private:
     lv_obj_t *_lists_all_done_card = nullptr;
     lv_obj_t *_lists_done_toggle_btn = nullptr;
     lv_obj_t *_lists_done_toggle_lbl = nullptr;
+    lv_obj_t *_lists_arm_hint = nullptr;
+    lv_obj_t *_lists_arm_hint_lbl = nullptr;
+    char _lists_armed_id[JOT_ID_MAX] = {};
+    uint32_t _lists_arm_expire_tick = 0;
+    bool _lists_armed_done = false;
     jot_lists_snapshot_t *_lists_snap = nullptr;
     jot_list_summary_t *_lists_summaries = nullptr;
     size_t _lists_summary_count = 0;
@@ -279,6 +287,9 @@ private:
     void syncListEntries(const jot_lists_snapshot_t &lsnap);
     void clearListEntryRows(void);
     EntryRenderedRow createListEntryRow(const jot_list_entry_t &e);
+    void armListEntry(size_t row_idx, bool done);
+    void disarmListEntry(void);
+    void positionListArmHint(const EntryRenderedRow &item);
 
     void showKeyboard(KbMode mode, const char *title, const char *initial, bool multiline);
     void hideKeyboard(void);
@@ -311,6 +322,7 @@ private:
     static void lists_select_cb(lv_event_t *e);
     static void lists_done_toggle_cb(lv_event_t *e);
     static void lists_entry_tap_cb(lv_event_t *e);
+    static void lists_detail_scroll_cb(lv_event_t *e);
     static void recent_btn_cb(lv_event_t *e);
     static void ts_pill_cb(lv_event_t *e);
     static void gear_btn_cb(lv_event_t *e);

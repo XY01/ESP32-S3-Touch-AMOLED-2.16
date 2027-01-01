@@ -351,6 +351,7 @@ bool Jot::back(void)
     }
     if (_lists_overlay != nullptr) {
         if (_lists_snap != nullptr && _lists_snap->in_detail) {
+            disarmListEntry();
             jot_backend_lists_close_detail();
             jot_backend_lists_get_snapshot(_lists_snap);
             updateListsHeader(*_lists_snap);
@@ -612,6 +613,11 @@ void Jot::destroyUi(void)
     _lists_all_done_card = nullptr;
     _lists_done_toggle_btn = nullptr;
     _lists_done_toggle_lbl = nullptr;
+    _lists_arm_hint = nullptr;
+    _lists_arm_hint_lbl = nullptr;
+    _lists_armed_id[0] = '\0';
+    _lists_arm_expire_tick = 0;
+    _lists_armed_done = false;
     free(_lists_snap);
     _lists_snap = nullptr;
     free(_lists_summaries);
@@ -2354,6 +2360,10 @@ void Jot::timer_cb(lv_timer_t *timer)
     }
 
     if (self->_lists_overlay != nullptr && self->_lists_snap != nullptr) {
+        if (self->_lists_armed_id[0] != '\0' &&
+                static_cast<int32_t>(now - self->_lists_arm_expire_tick) >= 0) {
+            self->disarmListEntry();
+        }
         const bool lists_busy = (self->_lists_snap->loading_lists ||
                                  self->_lists_snap->loading_detail ||
                                  self->_lists_snap->pending_patch_count > 0);
@@ -4225,6 +4235,7 @@ bool s_lists_styles_ready = false;
 lv_style_t s_lists_scroll_style;
 lv_style_t s_lists_row_style;
 lv_style_t s_lists_row_done_style;
+lv_style_t s_lists_row_armed_style;
 lv_style_t s_lists_badge_style;
 lv_style_t s_lists_badge_family_style;
 lv_style_t s_lists_count_open_style;
@@ -4232,6 +4243,8 @@ lv_style_t s_lists_count_done_style;
 lv_style_t s_lists_chk_open_style;
 lv_style_t s_lists_chk_done_style;
 lv_style_t s_lists_chk_pending_style;
+lv_style_t s_lists_chk_armed_style;
+lv_style_t s_lists_arm_hint_style;
 lv_style_t s_lists_done_hdr_style;
 
 void ensure_lists_styles()
@@ -4273,6 +4286,11 @@ void ensure_lists_styles()
     lv_style_set_outline_width(&s_lists_row_done_style, 0);
     lv_style_set_radius(&s_lists_row_done_style, 10);
     lv_style_set_pad_all(&s_lists_row_done_style, 0);
+
+    lv_style_init(&s_lists_row_armed_style);
+    lv_style_set_bg_color(&s_lists_row_armed_style, lv_color_hex(0x261C10));
+    lv_style_set_border_width(&s_lists_row_armed_style, 2);
+    lv_style_set_border_color(&s_lists_row_armed_style, lv_color_hex(COL_AMBER));
 
     lv_style_init(&s_lists_badge_style);
     lv_style_set_bg_color(&s_lists_badge_style, lv_color_hex(0x1E2837));
@@ -4341,6 +4359,20 @@ void ensure_lists_styles()
 
     lv_style_init(&s_lists_chk_pending_style);
     lv_style_set_border_color(&s_lists_chk_pending_style, lv_color_hex(COL_AMBER));
+
+    lv_style_init(&s_lists_chk_armed_style);
+    lv_style_set_border_color(&s_lists_chk_armed_style, lv_color_hex(COL_AMBER));
+
+    lv_style_init(&s_lists_arm_hint_style);
+    lv_style_set_bg_color(&s_lists_arm_hint_style, lv_color_hex(0x3D290D));
+    lv_style_set_bg_opa(&s_lists_arm_hint_style, LV_OPA_COVER);
+    lv_style_set_bg_grad_dir(&s_lists_arm_hint_style, LV_GRAD_DIR_NONE);
+    lv_style_set_border_width(&s_lists_arm_hint_style, 1);
+    lv_style_set_border_color(&s_lists_arm_hint_style, lv_color_hex(COL_AMBER));
+    lv_style_set_shadow_width(&s_lists_arm_hint_style, 0);
+    lv_style_set_outline_width(&s_lists_arm_hint_style, 0);
+    lv_style_set_radius(&s_lists_arm_hint_style, 12);
+    lv_style_set_pad_all(&s_lists_arm_hint_style, 0);
 
     lv_style_init(&s_lists_done_hdr_style);
     lv_style_set_bg_color(&s_lists_done_hdr_style, lv_color_hex(COL_CARD_ALT));
@@ -4450,6 +4482,9 @@ void Jot::showListsView(void)
     _lists_row_count = 0;
     _entry_row_count = 0;
     _lists_show_done = false;
+    _lists_armed_id[0] = '\0';
+    _lists_arm_expire_tick = 0;
+    _lists_armed_done = false;
     _lists_rendered_once = false;
     _lists_rendered_in_detail = false;
     _lists_last_snap_tick = lv_tick_get();
@@ -4522,7 +4557,26 @@ void Jot::showListsView(void)
     lv_obj_set_scroll_dir(_lists_detail_scroll, LV_DIR_VER);
     lv_obj_set_scrollbar_mode(_lists_detail_scroll, LV_SCROLLBAR_MODE_ACTIVE);
     lv_obj_clear_flag(_lists_detail_scroll, LV_OBJ_FLAG_SCROLL_CHAIN);
+    lv_obj_add_event_cb(_lists_detail_scroll, lists_detail_scroll_cb, LV_EVENT_SCROLL_BEGIN, this);
+    lv_obj_add_event_cb(_lists_detail_scroll, lists_detail_scroll_cb, LV_EVENT_SCROLL, this);
     lv_obj_add_flag(_lists_detail_scroll, LV_OBJ_FLAG_HIDDEN);
+
+    /* Shared inline 2-tap confirm hint pill (repositioned over armed row, zero rebuild) */
+    _lists_arm_hint = lv_obj_create(_lists_detail_scroll);
+    lv_obj_remove_style_all(_lists_arm_hint);
+    lv_obj_add_style(_lists_arm_hint, &s_lists_arm_hint_style, LV_PART_MAIN);
+    lv_obj_set_size(_lists_arm_hint, 128, 26);
+    clear_obj_scroll_focus_flags(_lists_arm_hint);
+    lv_obj_clear_flag(_lists_arm_hint, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(_lists_arm_hint, LV_OBJ_FLAG_HIDDEN);
+
+    _lists_arm_hint_lbl = lv_label_create(_lists_arm_hint);
+    lv_label_set_text(_lists_arm_hint_lbl, "Tap again: Done");
+    lv_obj_set_style_text_font(_lists_arm_hint_lbl, &lv_font_montserrat_12, LV_PART_MAIN);
+    lv_obj_set_style_text_color(_lists_arm_hint_lbl, lv_color_hex(COL_AMBER), LV_PART_MAIN);
+    lv_obj_center(_lists_arm_hint_lbl);
+    clear_obj_scroll_focus_flags(_lists_arm_hint_lbl);
+    lv_obj_clear_flag(_lists_arm_hint_lbl, LV_OBJ_FLAG_CLICKABLE);
 
     jot_backend_lists_open();
     jot_backend_lists_get_snapshot(_lists_snap);
@@ -4559,6 +4613,8 @@ void Jot::hideListsView(void)
         _lists_all_done_card = nullptr;
         _lists_done_toggle_btn = nullptr;
         _lists_done_toggle_lbl = nullptr;
+        _lists_arm_hint = nullptr;
+        _lists_arm_hint_lbl = nullptr;
         lv_obj_add_flag(old, LV_OBJ_FLAG_HIDDEN);
         lv_obj_delete_async(old);
     }
@@ -4577,6 +4633,9 @@ void Jot::hideListsView(void)
     free(_lists_snap);
     _lists_snap = nullptr;
     _lists_show_done = false;
+    _lists_armed_id[0] = '\0';
+    _lists_arm_expire_tick = 0;
+    _lists_armed_done = false;
     _lists_rendered_once = false;
     _lists_rendered_in_detail = false;
     jot_backend_lists_close();
@@ -4949,7 +5008,7 @@ Jot::EntryRenderedRow Jot::createListEntryRow(const jot_list_entry_t &e)
     lv_obj_set_size(row, row_w, row_h);
     clear_obj_scroll_focus_flags(row);
     lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_event_cb(row, lists_entry_tap_cb, LV_EVENT_CLICKED, this);
+    lv_obj_add_event_cb(row, lists_entry_tap_cb, LV_EVENT_SHORT_CLICKED, this);
     item.row = row;
 
     /* Large tactile visual checkbox (30x30 centered inside generous 56x>=56 row tap area) */
@@ -4963,6 +5022,7 @@ Jot::EntryRenderedRow Jot::createListEntryRow(const jot_list_entry_t &e)
     lv_obj_set_pos(chk, 13, (row_h - 30) / 2);
     clear_obj_scroll_focus_flags(chk);
     lv_obj_clear_flag(chk, LV_OBJ_FLAG_CLICKABLE);
+    item.chk = chk;
 
     if (e.done) {
         lv_obj_t *ok = lv_label_create(chk);
@@ -5017,6 +5077,7 @@ void Jot::syncListEntries(const jot_lists_snapshot_t &lsnap)
     updateListsHeader(lsnap);
 
     if (_list_entry_count == 0) {
+        disarmListEntry();
         clearListEntryRows();
         if (_lists_detail_err_card != nullptr) {
             lv_obj_add_flag(_lists_detail_err_card, LV_OBJ_FLAG_HIDDEN);
@@ -5240,6 +5301,108 @@ void Jot::syncListEntries(const jot_lists_snapshot_t &lsnap)
     } else if (_lists_done_toggle_btn != nullptr) {
         lv_obj_add_flag(_lists_done_toggle_btn, LV_OBJ_FLAG_HIDDEN);
     }
+
+    /* Keep armed state consistent if rows moved, updated, or were removed during sync */
+    if (_lists_armed_id[0] != '\0') {
+        bool armed_valid = false;
+        for (size_t i = 0; i < _entry_row_count; ++i) {
+            if (strcmp(_entry_rows[i].id, _lists_armed_id) != 0) {
+                continue;
+            }
+            bool pending = false;
+            bool cur_done = _entry_rows[i].done;
+            for (size_t ei = 0; ei < _list_entry_count; ++ei) {
+                if (strcmp(_list_entries[ei].id, _lists_armed_id) == 0) {
+                    pending = _list_entries[ei].patch_pending;
+                    cur_done = _list_entries[ei].done;
+                    break;
+                }
+            }
+            if (!pending && cur_done == _lists_armed_done) {
+                armed_valid = true;
+                if (!_entry_rows[i].armed) {
+                    lv_obj_add_style(_entry_rows[i].row, &s_lists_row_armed_style, LV_PART_MAIN);
+                    if (_entry_rows[i].chk != nullptr) {
+                        lv_obj_add_style(_entry_rows[i].chk, &s_lists_chk_armed_style, LV_PART_MAIN);
+                    }
+                    _entry_rows[i].armed = true;
+                }
+                positionListArmHint(_entry_rows[i]);
+            }
+            break;
+        }
+        if (!armed_valid) {
+            disarmListEntry();
+        }
+    }
+}
+
+void Jot::positionListArmHint(const EntryRenderedRow &item)
+{
+    if (_lists_arm_hint == nullptr || item.row == nullptr || item.y < 0) {
+        return;
+    }
+    const int hint_w = 128;
+    const int hint_h = 26;
+    const int hint_x = 12 + 456 - 10 - hint_w;
+    const int hint_y = item.y + (item.h - hint_h) / 2;
+    lv_obj_set_pos(_lists_arm_hint, hint_x, hint_y);
+    lv_obj_move_foreground(_lists_arm_hint);
+}
+
+void Jot::armListEntry(size_t row_idx, bool done)
+{
+    if (_entry_rows == nullptr || row_idx >= _entry_row_count) {
+        return;
+    }
+    EntryRenderedRow &item = _entry_rows[row_idx];
+    if (item.row == nullptr || !item.id[0]) {
+        return;
+    }
+    if (_lists_armed_id[0] != '\0' && strcmp(_lists_armed_id, item.id) != 0) {
+        disarmListEntry();
+    }
+    strlcpy(_lists_armed_id, item.id, sizeof(_lists_armed_id));
+    _lists_armed_done = done;
+    _lists_arm_expire_tick = lv_tick_get() + LIST_ARM_TIMEOUT_MS;
+
+    if (!item.armed) {
+        lv_obj_add_style(item.row, &s_lists_row_armed_style, LV_PART_MAIN);
+        if (item.chk != nullptr) {
+            lv_obj_add_style(item.chk, &s_lists_chk_armed_style, LV_PART_MAIN);
+        }
+        item.armed = true;
+    }
+    if (_lists_arm_hint_lbl != nullptr) {
+        lv_label_set_text(_lists_arm_hint_lbl, done ? "Tap again: Undo" : "Tap again: Done");
+    }
+    if (_lists_arm_hint != nullptr) {
+        positionListArmHint(item);
+        lv_obj_clear_flag(_lists_arm_hint, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+void Jot::disarmListEntry(void)
+{
+    if (_lists_armed_id[0] != '\0' && _entry_rows != nullptr) {
+        for (size_t i = 0; i < _entry_row_count; ++i) {
+            if (_entry_rows[i].armed) {
+                if (_entry_rows[i].row != nullptr) {
+                    lv_obj_remove_style(_entry_rows[i].row, &s_lists_row_armed_style, LV_PART_MAIN);
+                }
+                if (_entry_rows[i].chk != nullptr) {
+                    lv_obj_remove_style(_entry_rows[i].chk, &s_lists_chk_armed_style, LV_PART_MAIN);
+                }
+                _entry_rows[i].armed = false;
+            }
+        }
+    }
+    _lists_armed_id[0] = '\0';
+    _lists_arm_expire_tick = 0;
+    _lists_armed_done = false;
+    if (_lists_arm_hint != nullptr) {
+        lv_obj_add_flag(_lists_arm_hint, LV_OBJ_FLAG_HIDDEN);
+    }
 }
 
 void Jot::lists_btn_cb(lv_event_t *e)
@@ -5268,6 +5431,7 @@ void Jot::lists_refresh_cb(lv_event_t *e)
     if (self == nullptr || self->_lists_snap == nullptr) {
         return;
     }
+    self->disarmListEntry();
     if (self->_lists_snap->in_detail) {
         jot_backend_lists_refresh_detail();
     } else {
@@ -5284,6 +5448,7 @@ void Jot::lists_select_cb(lv_event_t *e)
     }
     for (size_t i = 0; i < self->_lists_row_count; ++i) {
         if (self->_lists_rows[i].row == target && self->_lists_rows[i].id[0]) {
+            self->disarmListEntry();
             self->_lists_show_done = false;
             if (self->_lists_detail_scroll != nullptr) {
                 lv_obj_scroll_to_y(self->_lists_detail_scroll, 0, LV_ANIM_OFF);
@@ -5302,9 +5467,18 @@ void Jot::lists_done_toggle_cb(lv_event_t *e)
     if (self == nullptr || self->_lists_snap == nullptr) {
         return;
     }
+    self->disarmListEntry();
     self->_lists_show_done = !self->_lists_show_done;
     self->_lists_rendered_once = false;
     self->_lists_last_snap_tick = 0;
+}
+
+void Jot::lists_detail_scroll_cb(lv_event_t *e)
+{
+    auto *self = static_cast<Jot *>(lv_event_get_user_data(e));
+    if (self != nullptr && self->_lists_armed_id[0] != '\0') {
+        self->disarmListEntry();
+    }
 }
 
 void Jot::lists_entry_tap_cb(lv_event_t *e)
@@ -5315,12 +5489,35 @@ void Jot::lists_entry_tap_cb(lv_event_t *e)
             self->_lists_snap == nullptr) {
         return;
     }
+    /* Ignore if active input device is scrolling. */
+    lv_indev_t *indev = lv_indev_active();
+    if (indev != nullptr && lv_indev_get_scroll_obj(indev) != nullptr) {
+        return;
+    }
     for (size_t i = 0; i < self->_entry_row_count; ++i) {
         if (self->_entry_rows[i].row == target && self->_entry_rows[i].id[0]) {
             for (size_t ei = 0; ei < self->_list_entry_count; ++ei) {
                 if (strcmp(self->_list_entries[ei].id, self->_entry_rows[i].id) == 0) {
-                    const bool next_done = !self->_list_entries[ei].done;
-                    jot_backend_lists_set_entry_done(self->_list_entries[ei].id, next_done);
+                    const jot_list_entry_t &entry = self->_list_entries[ei];
+                    if (entry.patch_pending) {
+                        self->disarmListEntry();
+                        return;
+                    }
+                    const uint32_t now = lv_tick_get();
+                    const bool is_armed_same =
+                        (self->_lists_armed_id[0] != '\0' &&
+                         strcmp(self->_lists_armed_id, entry.id) == 0 &&
+                         self->_lists_armed_done == entry.done &&
+                         static_cast<int32_t>(now - self->_lists_arm_expire_tick) < 0);
+                    if (!is_armed_same) {
+                        self->armListEntry(i, entry.done);
+                        return;
+                    }
+                    const bool next_done = !entry.done;
+                    char entry_id[JOT_ID_MAX];
+                    strlcpy(entry_id, entry.id, sizeof(entry_id));
+                    self->disarmListEntry();
+                    jot_backend_lists_set_entry_done(entry_id, next_done);
                     /* Defer LVGL row reconciliation to timer_cb (never delete clicked obj in-handler). */
                     self->_lists_last_snap_tick = 0;
                     self->_lists_rendered_once = false;
