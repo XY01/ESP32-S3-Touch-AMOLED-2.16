@@ -67,6 +67,7 @@ constexpr uint32_t COL_AMBER    = 0xFFB74D;
 constexpr uint32_t COL_RED      = 0xE53946;
 constexpr uint32_t COL_ERR      = 0xF06A6A;
 constexpr uint32_t COL_TEAL     = 0x26A69A;
+constexpr uint32_t COL_PURPLE   = 0xB39DDB;
 
 constexpr int SAFE_BOTTOM_Y     = 458;
 constexpr int HDR_H             = 56;
@@ -79,6 +80,7 @@ lv_style_t s_list_style;
 lv_style_t s_card_style;
 lv_style_t s_card_amber_style;
 lv_style_t s_card_cyan_style;
+lv_style_t s_card_purple_style;
 lv_style_t s_opt_style;
 lv_style_t s_opt_sel_style;
 lv_style_t s_btn_style;
@@ -111,11 +113,29 @@ void ensure_styles()
     init_opaque_style(&s_card_style, COL_CARD, 8, 0, 0);
     init_opaque_style(&s_card_amber_style, COL_CARD, 8, 2, COL_AMBER);
     init_opaque_style(&s_card_cyan_style, COL_CARD, 8, 2, COL_CYAN);
+    init_opaque_style(&s_card_purple_style, COL_CARD, 8, 2, COL_PURPLE);
     init_opaque_style(&s_opt_style, 0x16324A, 8, 1, COL_BORDER);
     init_opaque_style(&s_opt_sel_style, 0x1A4E6E, 8, 2, COL_CYAN);
     init_opaque_style(&s_btn_style, COL_BTN, 8, 1, COL_BORDER);
     init_opaque_style(&s_pill_amber_style, 0x342815, 8, 0, 0);
     init_opaque_style(&s_pill_teal_style, 0x143330, 8, 0, 0);
+}
+
+struct InFlightVisual {
+    const char *label;
+    uint32_t color;
+    lv_style_t *card_style;
+};
+
+InFlightVisual inflight_visual(const orca_in_flight_item_t &it)
+{
+    if (strcmp(it.state, "waiting") == 0) {
+        return { "WAITING", COL_PURPLE, &s_card_purple_style };
+    }
+    if (it.is_worker || strcmp(it.state, "working") == 0) {
+        return { "WORKING", COL_AMBER, &s_card_cyan_style };
+    }
+    return { "IN PROGRESS", COL_CYAN, &s_card_style };
 }
 
 void clear_scroll_focus(lv_obj_t *obj)
@@ -1024,10 +1044,10 @@ void Orca::reconcileInFlight(const orca_snapshot_t &snap)
         const bool needs_update = (!same_slot || rc.hash != h);
 
         if (rc.card == nullptr) {
+            const InFlightVisual vis = inflight_visual(it);
             rc.card = lv_button_create(_if_list);
             lv_obj_remove_style_all(rc.card);
-            lv_obj_add_style(rc.card, it.is_worker ? &s_card_cyan_style : &s_card_style,
-                             LV_PART_MAIN);
+            lv_obj_add_style(rc.card, vis.card_style, LV_PART_MAIN);
             lv_obj_add_event_cb(rc.card, if_card_cb, LV_EVENT_CLICKED,
                                 reinterpret_cast<void *>(static_cast<uintptr_t>(i)));
             clear_scroll_focus(rc.card);
@@ -1070,20 +1090,17 @@ void Orca::reconcileInFlight(const orca_snapshot_t &snap)
             strlcpy(rc.id, it.id, sizeof(rc.id));
             rc.hash = h;
 
+            const InFlightVisual vis = inflight_visual(it);
             lv_obj_remove_style(rc.card, &s_card_style, LV_PART_MAIN);
             lv_obj_remove_style(rc.card, &s_card_cyan_style, LV_PART_MAIN);
-            lv_obj_add_style(rc.card, it.is_worker ? &s_card_cyan_style : &s_card_style,
-                             LV_PART_MAIN);
+            lv_obj_remove_style(rc.card, &s_card_purple_style, LV_PART_MAIN);
+            lv_obj_add_style(rc.card, vis.card_style, LV_PART_MAIN);
 
-            lv_obj_set_style_bg_color(rc.badge_dot,
-                                      lv_color_hex(it.is_worker ? COL_AMBER : COL_CYAN),
-                                      LV_PART_MAIN);
+            lv_obj_set_style_bg_color(rc.badge_dot, lv_color_hex(vis.color), LV_PART_MAIN);
             char meta[96];
-            snprintf(meta, sizeof(meta), "%s  -  %s  -  %s",
-                     it.is_worker ? "WORKING" : "IN PROGRESS", it.host, it.bot);
+            snprintf(meta, sizeof(meta), "%s  -  %s  -  %s", vis.label, it.host, it.bot);
             lv_label_set_text(rc.meta_lbl, meta);
-            lv_obj_set_style_text_color(
-                rc.meta_lbl, lv_color_hex(it.is_worker ? COL_AMBER : COL_CYAN), LV_PART_MAIN);
+            lv_obj_set_style_text_color(rc.meta_lbl, lv_color_hex(vis.color), LV_PART_MAIN);
 
             char el[16];
             format_age_short(it.elapsed_s, el, sizeof(el));
@@ -1267,7 +1284,11 @@ void Orca::rebuildAskDetailBody()
     }
     if (_active_ask.has_pending_reply) {
         char pb[128];
-        snprintf(pb, sizeof(pb), "Sent (awaiting bot): %s", _active_ask.pending_preview);
+        if (_active_ask.pending_preview[0]) {
+            snprintf(pb, sizeof(pb), "Sent (awaiting bot): %s", _active_ask.pending_preview);
+        } else {
+            strlcpy(pb, "Reply sent - awaiting bot", sizeof(pb));
+        }
         lv_obj_t *pl = lv_label_create(ctx);
         lv_label_set_text(pl, pb);
         lv_obj_set_width(pl, CARD_W - 28);
@@ -1438,12 +1459,12 @@ void Orca::sendSelectedOptions()
         }
         orca_reply_answer_t &ao = req->answers[req->answer_count++];
         strlcpy(ao.question, _active_ask.decisions[d].question, sizeof(ao.question));
-        for (uint8_t r = 0; r < _active_ask.decisions[d].reply_count && ao.choice_count < ORCA_MAX_REPLIES; ++r) {
+        for (uint8_t r = 0; r < _active_ask.decisions[d].reply_count && ao.label_count < ORCA_MAX_REPLIES; ++r) {
             if (!(_selected_mask[d] & (1U << r))) {
                 continue;
             }
             const char *lbl = _active_ask.decisions[d].replies[r].label;
-            strlcpy(ao.choices[ao.choice_count++], lbl, ORCA_REPLY_LABEL_MAX);
+            strlcpy(ao.labels[ao.label_count++], lbl, ORCA_REPLY_LABEL_MAX);
             if (text_pos + strlen(lbl) + 4 < sizeof(req->text)) {
                 if (text_pos > 0) {
                     text_pos += static_cast<size_t>(snprintf(req->text + text_pos,
@@ -1662,20 +1683,21 @@ void Orca::showInFlightDetail(const orca_in_flight_item_t &item)
     lv_obj_set_style_bg_opa(_if_modal, LV_OPA_70, LV_PART_MAIN);
     clear_scroll_focus(_if_modal);
 
+    const InFlightVisual vis = inflight_visual(item);
     lv_obj_t *card = lv_obj_create(_if_modal);
     lv_obj_remove_style_all(card);
     lv_obj_set_size(card, 444, 320);
     lv_obj_set_pos(card, 18, 70);
-    lv_obj_add_style(card, &s_card_cyan_style, LV_PART_MAIN);
+    lv_obj_add_style(card, vis.card_style == &s_card_purple_style ? &s_card_purple_style : &s_card_cyan_style,
+                     LV_PART_MAIN);
     clear_scroll_focus(card);
 
     char hdr[96];
-    snprintf(hdr, sizeof(hdr), "%s  -  %s (%s)",
-             item.is_worker ? "WORKING" : "IN PROGRESS", item.bot, item.host);
+    snprintf(hdr, sizeof(hdr), "%s  -  %s (%s)", vis.label, item.bot, item.host);
     lv_obj_t *hl = lv_label_create(card);
     lv_label_set_text(hl, hdr);
     lv_obj_set_style_text_font(hl, &lv_font_montserrat_14, LV_PART_MAIN);
-    lv_obj_set_style_text_color(hl, lv_color_hex(item.is_worker ? COL_AMBER : COL_CYAN), LV_PART_MAIN);
+    lv_obj_set_style_text_color(hl, lv_color_hex(vis.color), LV_PART_MAIN);
     lv_obj_set_pos(hl, 18, 16);
 
     lv_obj_t *tl = lv_label_create(card);
@@ -1688,8 +1710,9 @@ void Orca::showInFlightDetail(const orca_in_flight_item_t &item)
 
     char el[24];
     format_age_short(item.elapsed_s, el, sizeof(el));
-    char meta[256];
-    snprintf(meta, sizeof(meta), "Agent: %s\nElapsed: %s\nItem: #%d\nWorkspace: %s",
+    char meta[288];
+    snprintf(meta, sizeof(meta), "State: %s\nAgent: %s\nElapsed: %s\nItem: #%d\nWorkspace: %s",
+             item.state[0] ? item.state : vis.label,
              item.agent[0] ? item.agent : "-",
              el,
              item.item_number,

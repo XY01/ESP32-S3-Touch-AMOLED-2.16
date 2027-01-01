@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <time.h>
 
 #include "cJSON.h"
 #include "esp_crt_bundle.h"
@@ -191,6 +192,20 @@ static bool json_get_bool(const cJSON *obj, const char *key, bool def_val)
     }
     const cJSON *item = cJSON_GetObjectItemCaseSensitive(obj, key);
     return cJSON_IsBool(item) ? cJSON_IsTrue(item) : def_val;
+}
+
+static uint32_t compute_age_s(int64_t ts_unix_s)
+{
+    if (ts_unix_s <= 0) {
+        return 0;
+    }
+    const int64_t now_s = (int64_t)time(NULL);
+    /* Only compute from wall clock if SNTP has set a sane post-2023 time. */
+    if (now_s < 1700000000LL || now_s < ts_unix_s) {
+        return 0;
+    }
+    const int64_t diff = now_s - ts_unix_s;
+    return (diff > (int64_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)diff;
 }
 
 static esp_err_t orca_http_event_cb(esp_http_client_event_t *evt)
@@ -816,7 +831,23 @@ esp_err_t orca_client_check_health(
                 out->rev = json_get_i64(root, "rev", 0);
                 out->cache_age_ms = (uint32_t)json_get_int(root, "cache_age_ms", 0);
                 const cJSON *hosts = cJSON_GetObjectItemCaseSensitive(root, "hosts");
-                if (cJSON_IsArray(hosts)) {
+                if (cJSON_IsObject(hosts)) {
+                    const cJSON *hitem = NULL;
+                    cJSON_ArrayForEach(hitem, hosts) {
+                        if (out->host_count >= ORCA_MAX_HEALTH_HOSTS) {
+                            break;
+                        }
+                        if (!cJSON_IsObject(hitem) || !hitem->string) {
+                            continue;
+                        }
+                        orca_health_host_t *dst = &out->hosts[out->host_count++];
+                        strlcpy(dst->name, hitem->string, sizeof(dst->name));
+                        dst->online = json_get_bool(hitem, "online", false);
+                        dst->bots = (uint16_t)json_get_int(hitem, "bots", 0);
+                        dst->last_ok_at = json_get_i64(hitem, "last_ok_at", 0);
+                        json_copy_str(hitem, "error", dst->error, sizeof(dst->error));
+                    }
+                } else if (cJSON_IsArray(hosts)) {
                     const cJSON *hitem = NULL;
                     cJSON_ArrayForEach(hitem, hosts) {
                         if (out->host_count >= ORCA_MAX_HEALTH_HOSTS) {
@@ -829,6 +860,7 @@ esp_err_t orca_client_check_health(
                         json_copy_str(hitem, "name", dst->name, sizeof(dst->name));
                         dst->online = json_get_bool(hitem, "online", false);
                         dst->bots = (uint16_t)json_get_int(hitem, "bots", 0);
+                        dst->last_ok_at = json_get_i64(hitem, "last_ok_at", 0);
                         json_copy_str(hitem, "error", dst->error, sizeof(dst->error));
                     }
                 }
@@ -852,6 +884,28 @@ esp_err_t orca_client_check_health(
             if (esp_http_client_open(http, 0) == ESP_OK) {
                 (void)esp_http_client_fetch_headers(http);
                 out->auth_http_status = esp_http_client_get_status_code(http);
+                if (out->auth_http_status == 200 && body) {
+                    size_t slen = 0;
+                    (void)read_response_body(http, body, 2048, &slen);
+                    if (body[0]) {
+                        cJSON *sroot = cJSON_Parse(body);
+                        if (sroot) {
+                            out->summary_ok = true;
+                            const int64_t srev = json_get_i64(sroot, "rev", out->rev);
+                            if (srev != 0 || out->rev == 0) {
+                                out->rev = srev;
+                            }
+                            out->needs_you_count = json_get_int(sroot, "needs_you_count", 0);
+                            out->needs_you_actionable = json_get_int(
+                                sroot, "needs_you_actionable", out->needs_you_count);
+                            out->in_flight_count = json_get_int(sroot, "in_flight_count", 0);
+                            out->live_worker_count = json_get_int(sroot, "live_worker_count", 0);
+                            out->hosts_online = json_get_int(sroot, "hosts_online", 0);
+                            out->hosts_total = json_get_int(sroot, "hosts_total", 0);
+                            cJSON_Delete(sroot);
+                        }
+                    }
+                }
             }
         }
     }
@@ -1006,12 +1060,15 @@ static void parse_ask_item(const cJSON *obj, orca_ask_item_t *dst)
     json_copy_str(obj, "title", dst->title, sizeof(dst->title));
     json_copy_str(obj, "gist", dst->gist, sizeof(dst->gist));
     json_copy_id(obj, "question_event_id", dst->question_event_id, sizeof(dst->question_event_id));
-    dst->updated_at = json_get_i64(obj, "updated_at", 0);
-    dst->age_s = (uint32_t)json_get_int(obj, "age_s", 0);
+    dst->updated_at = json_get_i64(obj, "updated_at", 0); /* Unix seconds */
+    const int age_raw = json_get_int(obj, "age_s", -1);
+    dst->age_s = (age_raw >= 0) ? (uint32_t)age_raw : compute_age_s(dst->updated_at);
     dst->has_more_text = json_get_bool(obj, "has_more_text", false);
 
     const cJSON *pr = cJSON_GetObjectItemCaseSensitive(obj, "pending_reply");
-    if (cJSON_IsObject(pr)) {
+    if (cJSON_IsBool(pr)) {
+        dst->has_pending_reply = cJSON_IsTrue(pr);
+    } else if (cJSON_IsObject(pr)) {
         dst->has_pending_reply = true;
         json_copy_str(pr, "preview", dst->pending_preview, sizeof(dst->pending_preview));
     }
@@ -1255,16 +1312,18 @@ esp_err_t orca_client_get_in_flight(
             json_copy_id(it, "id", dst->id, sizeof(dst->id));
             char kind[16] = {};
             json_copy_str(it, "kind", kind, sizeof(kind));
-            dst->is_worker = (strcmp(kind, "worker") == 0);
             strlcpy(dst->host, host, sizeof(dst->host));
             json_copy_str(it, "bot", dst->bot, sizeof(dst->bot));
             dst->item_number = json_get_int(it, "item_number", 0);
             json_copy_str(it, "title", dst->title, sizeof(dst->title));
             json_copy_str(it, "state", dst->state, sizeof(dst->state));
+            dst->is_worker = (strcmp(kind, "worker") == 0) ||
+                             (kind[0] == '\0' && strcmp(dst->state, "working") == 0);
             json_copy_str(it, "agent", dst->agent, sizeof(dst->agent));
             json_copy_str(it, "workspace", dst->workspace, sizeof(dst->workspace));
-            dst->started_at = json_get_i64(it, "started_at", 0);
-            dst->elapsed_s = (uint32_t)json_get_int(it, "elapsed_s", 0);
+            dst->started_at = json_get_i64(it, "started_at", 0); /* Unix seconds */
+            const int el_raw = json_get_int(it, "elapsed_s", -1);
+            dst->elapsed_s = (el_raw >= 0) ? (uint32_t)el_raw : compute_age_s(dst->started_at);
             json_copy_str(it, "pr_url", dst->pr_url, sizeof(dst->pr_url));
         }
     }
@@ -1314,10 +1373,10 @@ esp_err_t orca_client_send_reply(
                 continue;
             }
             cJSON_AddStringToObject(ao, "question", req->answers[i].question);
-            cJSON *ch = cJSON_AddArrayToObject(ao, "choices");
-            if (ch) {
-                for (uint8_t j = 0; j < req->answers[i].choice_count && j < ORCA_MAX_REPLIES; ++j) {
-                    cJSON_AddItemToArray(ch, cJSON_CreateString(req->answers[i].choices[j]));
+            cJSON *labels = cJSON_AddArrayToObject(ao, "labels");
+            if (labels) {
+                for (uint8_t j = 0; j < req->answers[i].label_count && j < ORCA_MAX_REPLIES; ++j) {
+                    cJSON_AddItemToArray(labels, cJSON_CreateString(req->answers[i].labels[j]));
                 }
             }
             cJSON_AddItemToArray(answers, ao);

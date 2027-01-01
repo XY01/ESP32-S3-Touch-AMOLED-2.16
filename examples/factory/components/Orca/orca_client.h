@@ -63,6 +63,7 @@ typedef struct {
     char name[ORCA_HOST_NAME_MAX];
     bool online;
     uint16_t bots;
+    int64_t last_ok_at; /* Unix seconds */
     char error[48];
 } orca_health_host_t;
 
@@ -96,6 +97,13 @@ typedef struct {
     uint32_t http_ms;
     bool auth_checked;
     int auth_http_status;
+    bool summary_ok;
+    int needs_you_count;
+    int needs_you_actionable;
+    int in_flight_count;
+    int live_worker_count;
+    int hosts_online;
+    int hosts_total;
     int64_t rev;
     uint32_t cache_age_ms;
     uint8_t host_count;
@@ -113,7 +121,7 @@ typedef struct {
     char bot[ORCA_BOT_NAME_MAX];
     int number;
     char title[ORCA_TITLE_MAX];
-    int64_t updated_at;
+    int64_t updated_at; /* Unix seconds */
 } orca_latest_ask_t;
 
 typedef struct {
@@ -148,7 +156,7 @@ typedef struct {
     char title[ORCA_TITLE_MAX];
     char gist[ORCA_GIST_MAX];
     char question_event_id[ORCA_EVENT_ID_MAX];
-    int64_t updated_at;
+    int64_t updated_at; /* Unix seconds */
     uint32_t age_s;
     bool has_more_text;
     bool has_pending_reply;
@@ -173,7 +181,7 @@ typedef struct {
     char state[ORCA_STATE_MAX];
     char agent[ORCA_AGENT_MAX];
     char workspace[ORCA_WORKSPACE_MAX];
-    int64_t started_at;
+    int64_t started_at; /* Unix seconds */
     uint32_t elapsed_s;
     char pr_url[ORCA_PR_URL_MAX];
 } orca_in_flight_item_t;
@@ -187,8 +195,8 @@ typedef struct {
 
 typedef struct {
     char question[ORCA_QUESTION_MAX];
-    uint8_t choice_count;
-    char choices[ORCA_MAX_REPLIES][ORCA_REPLY_LABEL_MAX];
+    uint8_t label_count;
+    char labels[ORCA_MAX_REPLIES][ORCA_REPLY_LABEL_MAX];
 } orca_reply_answer_t;
 
 typedef struct {

@@ -732,7 +732,7 @@ static void do_poll(bool force_lists)
         orca_notify_set_badge_count(actionable);
 
         for (uint8_t i = 0; i < if_meta.count; ++i) {
-            if (new_if[i].is_worker) {
+            if (new_if[i].is_worker && strcmp(new_if[i].state, "waiting") != 0) {
                 live_workers++;
             }
         }

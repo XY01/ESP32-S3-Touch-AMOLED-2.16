@@ -106,15 +106,26 @@ static void orca_health_task(void *arg)
     if (h->auth_checked) {
         orca_replyf("auth: http=%d\n", h->auth_http_status);
     }
+    if (h->summary_ok) {
+        orca_replyf("summary: rev=%lld needs_you=%d actionable=%d in_flight=%d workers=%d hosts=%d/%d\n",
+                    (long long)h->rev, h->needs_you_count, h->needs_you_actionable,
+                    h->in_flight_count, h->live_worker_count,
+                    h->hosts_online, h->hosts_total);
+    }
     if (h->host_count > 0) {
         for (uint8_t i = 0; i < h->host_count; ++i) {
-            orca_replyf("host[%u]: %s online=%d bots=%u%s%s\n",
+            orca_replyf("host[%u]: %s online=%d bots=%u last_ok=%lld%s%s\n",
                         (unsigned)i, h->hosts[i].name, (int)h->hosts[i].online,
                         (unsigned)h->hosts[i].bots,
+                        (long long)h->hosts[i].last_ok_at,
                         h->hosts[i].error[0] ? " err=" : "",
                         h->hosts[i].error[0] ? h->hosts[i].error : "");
         }
     }
+    orca_replyf("mem: free_int=%u min_int=%u free_psram=%u\n",
+                (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     orca_replyf("result: %s | %s | %s\n",
                 h->ok ? "OK" : "FAIL", h->summary, h->detail);
     orca_replyf("=========================\n");
