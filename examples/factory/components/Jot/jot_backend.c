@@ -26,7 +26,9 @@
 #include "freertos/task.h"
 #include "jot_ts_bridge.h"
 #include "mbedtls/platform_util.h"
+#include "net_session.h"
 #include "nvs.h"
+#include "power_service.h"
 #include "storage_service.h"
 
 static const char *TAG = "jot_backend";
@@ -1047,6 +1049,36 @@ static void copy_cfg_snapshot(jot_config_t *out)
     unlock_state();
 }
 
+static esp_err_t wait_for_jot_net(const jot_config_t *cfg, bool *out_no_creds, char *out_err, size_t out_err_size)
+{
+    if (out_no_creds) {
+        *out_no_creds = false;
+    }
+    const net_level_t level = (cfg && cfg->auto_ts) ? NET_LEVEL_TAILSCALE : NET_LEVEL_WIFI;
+    (void)net_session_acquire(NET_CLIENT_JOT, level);
+    const esp_err_t err = net_session_wait_ready(level, 15000, &s_abort_op_req);
+    if (err == ESP_OK) {
+        return ESP_OK;
+    }
+    if (err == ESP_ERR_NOT_FOUND) {
+        if (out_no_creds) {
+            *out_no_creds = true;
+        }
+        if (out_err && out_err_size > 0) {
+            strlcpy(out_err, "No Wi-Fi configured - tap WLAN", out_err_size);
+        }
+    } else if (err == ESP_ERR_TIMEOUT) {
+        if (out_err && out_err_size > 0) {
+            strlcpy(out_err, "Network connection timed out", out_err_size);
+        }
+    } else {
+        if (out_err && out_err_size > 0) {
+            strlcpy(out_err, "Tailscale/Wi-Fi not ready", out_err_size);
+        }
+    }
+    return err;
+}
+
 static void do_transcribe_wav(bool for_bot)
 {
     if (!s_wav_buf || s_wav_len <= 44) {
@@ -1075,31 +1107,6 @@ static void do_transcribe_wav(bool for_bot)
         return;
     }
 
-    jot_net_status_t net = {};
-    jot_ts_get_net_status(&net);
-    if (!net.wifi_connected) {
-        lock_state();
-        if (for_bot && s_bot_snap) {
-            s_bot_snap->error_is_auth = false;
-            s_bot_snap->error_is_wifi = true;
-            s_bot_snap->last_http_status = 0;
-            strlcpy(s_bot_snap->error_msg, "Wi-Fi is disconnected", sizeof(s_bot_snap->error_msg));
-            set_bot_composer_locked(JOT_BOT_UI_ERROR_TRANSCRIBE);
-        } else {
-            s_snap->error_is_auth = false;
-            s_snap->error_is_wifi = true;
-            s_snap->last_http_status = 0;
-            strlcpy(s_snap->error_msg, "Wi-Fi is disconnected", sizeof(s_snap->error_msg));
-            set_state_locked(JOT_STATE_ERROR_TRANSCRIBE);
-        }
-        unlock_state();
-        mbedtls_platform_zeroize(&cfg, sizeof(cfg));
-        return;
-    }
-    if (cfg.auto_ts && !net.ts_enabled) {
-        (void)jot_ts_set_enabled(true);
-    }
-
     s_abort_op_req = false;
     atomic_store(&s_progress_stage, JOT_PROGRESS_CONNECTING);
     atomic_store(&s_progress_pct, 0);
@@ -1119,6 +1126,39 @@ static void do_transcribe_wav(bool for_bot)
         set_state_locked(JOT_STATE_TRANSCRIBING);
     }
     unlock_state();
+
+    bool no_creds = false;
+    char net_err[JOT_ERR_MSG_MAX] = {};
+    if (wait_for_jot_net(&cfg, &no_creds, net_err, sizeof(net_err)) != ESP_OK) {
+        if (s_abort_op_req) {
+            lock_state();
+            if (for_bot && s_bot_snap) {
+                set_bot_composer_locked(JOT_BOT_UI_IDLE);
+            } else {
+                set_state_locked(JOT_STATE_IDLE);
+            }
+            unlock_state();
+            mbedtls_platform_zeroize(&cfg, sizeof(cfg));
+            return;
+        }
+        lock_state();
+        if (for_bot && s_bot_snap) {
+            s_bot_snap->error_is_auth = false;
+            s_bot_snap->error_is_wifi = true;
+            s_bot_snap->last_http_status = 0;
+            strlcpy(s_bot_snap->error_msg, net_err[0] ? net_err : "Wi-Fi is disconnected", sizeof(s_bot_snap->error_msg));
+            set_bot_composer_locked(JOT_BOT_UI_ERROR_TRANSCRIBE);
+        } else {
+            s_snap->error_is_auth = false;
+            s_snap->error_is_wifi = true;
+            s_snap->last_http_status = 0;
+            strlcpy(s_snap->error_msg, net_err[0] ? net_err : "Wi-Fi is disconnected", sizeof(s_snap->error_msg));
+            set_state_locked(JOT_STATE_ERROR_TRANSCRIBE);
+        }
+        unlock_state();
+        mbedtls_platform_zeroize(&cfg, sizeof(cfg));
+        return;
+    }
 
     char *text_buf = (char *)heap_caps_malloc(JOT_TEXT_MAX, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!text_buf) {
@@ -1685,17 +1725,16 @@ static bool prepare_history_net(jot_config_t *out_cfg)
         unlock_state();
         return false;
     }
-    jot_net_status_t net = {};
-    jot_ts_get_net_status(&net);
-    if (!net.wifi_connected) {
+    bool no_creds = false;
+    char net_err[JOT_ERR_MSG_MAX] = {};
+    if (wait_for_jot_net(out_cfg, &no_creds, net_err, sizeof(net_err)) != ESP_OK) {
         mbedtls_platform_zeroize(out_cfg, sizeof(*out_cfg));
-        lock_state();
-        post_notice_locked("Wi-Fi is disconnected", true);
-        unlock_state();
+        if (!s_abort_op_req) {
+            lock_state();
+            post_notice_locked(net_err[0] ? net_err : "Wi-Fi is disconnected", true);
+            unlock_state();
+        }
         return false;
-    }
-    if (out_cfg->auto_ts && !net.ts_enabled) {
-        (void)jot_ts_set_enabled(true);
     }
     return true;
 }
@@ -2103,14 +2142,10 @@ static void do_bot_poll_state(bool force_allow_fetch)
         mbedtls_platform_zeroize(&cfg, sizeof(cfg));
         return;
     }
-    jot_net_status_t net = {};
-    jot_ts_get_net_status(&net);
-    if (!net.wifi_connected) {
+    s_abort_op_req = false;
+    if (wait_for_jot_net(&cfg, NULL, NULL, 0) != ESP_OK) {
         mbedtls_platform_zeroize(&cfg, sizeof(cfg));
         return;
-    }
-    if (cfg.auto_ts && !net.ts_enabled) {
-        (void)jot_ts_set_enabled(true);
     }
 
     jot_bot_state_t st;
@@ -2692,13 +2727,9 @@ static void jot_worker_task(void *arg)
             if (!s_cfg.token[0]) {
                 (void)do_import_from_sd(true);
             }
-            if (s_cfg.auto_ts) {
-                jot_net_status_t net = {};
-                jot_ts_get_net_status(&net);
-                if (net.wifi_connected && !net.ts_enabled) {
-                    ESP_LOGI(TAG, "Auto-enabling Tailscale for Jot");
-                    (void)jot_ts_set_enabled(true);
-                }
+            if (atomic_load(&s_jot_active)) {
+                (void)net_session_acquire(
+                    NET_CLIENT_JOT, s_cfg.auto_ts ? NET_LEVEL_TAILSCALE : NET_LEVEL_WIFI);
             }
             break;
         case CMD_RECORD_START:
@@ -2827,16 +2858,21 @@ esp_err_t jot_backend_start(void)
     s_stop_record_req = false;
     s_cancel_record_req = false;
     s_abort_op_req = false;
-    load_config_defaults(&s_cfg);
+    load_config_from_nvs();
     lock_state();
     memset(s_snap, 0, sizeof(*s_snap));
     publish_config_locked();
     unlock_state();
 
+    /* Immediately request Wi-Fi (+ Tailscale) on app open without waiting for Record. */
+    (void)net_session_acquire(
+        NET_CLIENT_JOT, s_cfg.auto_ts ? NET_LEVEL_TAILSCALE : NET_LEVEL_WIFI);
+
     if (xTaskCreatePinnedToCore(
             jot_worker_task, "jot_wrk", JOT_WORKER_STACK_BYTES,
             NULL, JOT_WORKER_PRIO, &s_worker_task, PRO_CPU_NUM) != pdPASS) {
         s_worker_task = NULL;
+        (void)net_session_release(NET_CLIENT_JOT, NET_SESSION_DEFAULT_LINGER_MS);
         return ESP_ERR_NO_MEM;
     }
 
@@ -2845,21 +2881,59 @@ esp_err_t jot_backend_start(void)
     return ESP_OK;
 }
 
-void jot_backend_pause(void)
+esp_err_t jot_backend_resume(void)
 {
-    if (!s_worker_task) {
-        return;
+    if (!s_snap || !s_cmd_queue || !s_events) {
+        return jot_backend_start();
     }
-    lock_state();
-    const bool recording = (s_snap && s_snap->state == JOT_STATE_RECORDING) ||
-                           atomic_load(&s_bot_rec_active);
-    unlock_state();
-    if (recording) {
-        s_cancel_record_req = true;
-        for (int i = 0; i < 50 && audio_session_get_owner() == AUDIO_OWNER_JOT; ++i) {
-            vTaskDelay(pdMS_TO_TICKS(10));
+    if (!s_client) {
+        s_client = jot_client_create();
+        if (!s_client) {
+            return ESP_ERR_NO_MEM;
         }
     }
+
+    /* Re-acquire network lease immediately (cancels 25 s linger if still warm). */
+    (void)net_session_acquire(
+        NET_CLIENT_JOT, s_cfg.auto_ts ? NET_LEVEL_TAILSCALE : NET_LEVEL_WIFI);
+    atomic_store(&s_jot_active, true);
+
+    if (!s_worker_task) {
+        xEventGroupClearBits(s_events, JOT_WORKER_DONE_BIT);
+        s_stop_record_req = false;
+        s_cancel_record_req = false;
+        s_abort_op_req = false;
+        /* Preserve s_snap (including unsent REVIEW draft), s_history, s_bot_snap, s_lists_snap! */
+        if (xTaskCreatePinnedToCore(
+                jot_worker_task, "jot_wrk", JOT_WORKER_STACK_BYTES,
+                NULL, JOT_WORKER_PRIO, &s_worker_task, PRO_CPU_NUM) != pdPASS) {
+            s_worker_task = NULL;
+            return ESP_ERR_NO_MEM;
+        }
+    }
+    return ESP_OK;
+}
+
+void jot_backend_pause(void)
+{
+    atomic_store(&s_jot_active, false);
+    if (s_worker_task) {
+        lock_state();
+        const bool recording = (s_snap && s_snap->state == JOT_STATE_RECORDING) ||
+                               atomic_load(&s_bot_rec_active);
+        unlock_state();
+        if (recording) {
+            s_cancel_record_req = true;
+            for (int i = 0; i < 50 && audio_session_get_owner() == AUDIO_OWNER_JOT; ++i) {
+                vTaskDelay(pdMS_TO_TICKS(10));
+            }
+        }
+        s_abort_op_req = true;
+        jot_cmd_t exit_cmd = { .type = CMD_EXIT, .index = 0, .seq = 0 };
+        (void)xQueueSend(s_cmd_queue, &exit_cmd, pdMS_TO_TICKS(100));
+        (void)xEventGroupWaitBits(s_events, JOT_WORKER_DONE_BIT, pdTRUE, pdFALSE, pdMS_TO_TICKS(2000));
+    }
+    (void)net_session_release(NET_CLIENT_JOT, NET_SESSION_DEFAULT_LINGER_MS);
 }
 
 void jot_backend_stop(void)
@@ -2872,6 +2946,7 @@ void jot_backend_stop(void)
         (void)xQueueSend(s_cmd_queue, &exit_cmd, pdMS_TO_TICKS(100));
         (void)xEventGroupWaitBits(s_events, JOT_WORKER_DONE_BIT, pdTRUE, pdFALSE, pdMS_TO_TICKS(4000));
     }
+    (void)net_session_release(NET_CLIENT_JOT, NET_SESSION_DEFAULT_LINGER_MS);
     jot_client_destroy(s_client);
     s_client = NULL;
     free_wav_buffer();

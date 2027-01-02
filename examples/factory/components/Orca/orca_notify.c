@@ -19,8 +19,10 @@
 #include "jot_backend.h"
 #include "jot_ts_bridge.h"
 #include "mbedtls/platform_util.h"
+#include "net_session.h"
 #include "orca_backend.h"
 #include "orca_client.h"
+#include "power_service.h"
 
 static const char *TAG = "orca_notify";
 
@@ -28,9 +30,12 @@ static const char *TAG = "orca_notify";
 #define ORCA_NOTIFY_PRIO             2
 #define ORCA_DEDUP_RING_SIZE         32
 #define ORCA_POLL_CHARGING_MS        30000
-#define ORCA_POLL_BATTERY_MS         60000
+#define ORCA_POLL_BATTERY_5M_MS      300000
+#define ORCA_POLL_BATTERY_OPP_MS     60000
 #define ORCA_POLL_MIN_BATTERY_PCT    15
-#define ORCA_POLL_TICK_MS            1000
+#define ORCA_POLL_MIN_WAKE_BATT_PCT  20
+#define ORCA_POLL_TICK_ACTIVE_MS     1000
+#define ORCA_POLL_TICK_SLEEP_MS      5000
 #define ORCA_PILL_UPDATE_MS          1000
 
 static TaskHandle_t s_notify_task = NULL;
@@ -144,9 +149,25 @@ void orca_notify_pause_and_wait(uint32_t timeout_ms)
     }
 }
 
-static bool should_poll_now(orca_config_t *out_cfg, uint32_t *out_interval_ms)
+static bool s_holding_usb_lease = false;
+
+static void release_usb_lease_if_held(void)
 {
-    if (orca_backend_is_active() || jot_backend_is_active()) {
+    if (s_holding_usb_lease) {
+        s_holding_usb_lease = false;
+        (void)net_session_release(NET_CLIENT_ORCA_BG, NET_SESSION_DEFAULT_LINGER_MS);
+    }
+}
+
+static bool should_poll_now(orca_config_t *out_cfg, uint32_t *out_interval_ms,
+                            bool *out_wake_poll_sleep, bool *out_on_usb)
+{
+    *out_wake_poll_sleep = false;
+    *out_on_usb = false;
+
+    const orca_bg_mode_t bg_mode = power_service_get_bg_mode();
+    if (bg_mode == ORCA_BG_OFF || orca_backend_is_active() || jot_backend_is_active()) {
+        release_usb_lease_if_held();
         return false;
     }
     if (audio_session_get_owner() != AUDIO_OWNER_NONE) {
@@ -154,34 +175,54 @@ static bool should_poll_now(orca_config_t *out_cfg, uint32_t *out_interval_ms)
     }
 
     orca_backend_get_config_ram(out_cfg);
-    if (!out_cfg->bg_poll_enabled || !out_cfg->token[0] || !out_cfg->host[0] || out_cfg->port == 0) {
+    if (!out_cfg->token[0] || !out_cfg->host[0] || out_cfg->port == 0) {
+        release_usb_lease_if_held();
         mbedtls_platform_zeroize(out_cfg, sizeof(*out_cfg));
         return false;
     }
 
-    jot_net_status_t net = {};
-    jot_ts_get_net_status(&net);
-    if (!net.wifi_connected || net.ts_state != JOT_TS_CONNECTED) {
-        mbedtls_platform_zeroize(out_cfg, sizeof(*out_cfg));
-        return false;
-    }
-
-    bool charging = false;
+    bool ext_power = false;
     int battery_pct = -1;
     bool battery_valid = false;
-    if (orca_sys_get_power(&charging, &battery_pct, &battery_valid)) {
-        if (charging) {
-            *out_interval_ms = ORCA_POLL_CHARGING_MS;
-        } else if (!battery_valid || battery_pct >= ORCA_POLL_MIN_BATTERY_PCT) {
-            *out_interval_ms = ORCA_POLL_BATTERY_MS;
-        } else {
-            /* Low battery (< 15%): pause background polling. */
+    (void)orca_sys_get_power(&ext_power, &battery_pct, &battery_valid);
+    *out_on_usb = ext_power;
+
+    if (ext_power) {
+        /* Keep Tailscale warm on USB power without 30 s radio cycling. */
+        if (!s_holding_usb_lease) {
+            s_holding_usb_lease = true;
+            (void)net_session_acquire(NET_CLIENT_ORCA_BG, NET_LEVEL_TAILSCALE);
+        }
+        *out_interval_ms = ORCA_POLL_CHARGING_MS;
+        return true;
+    }
+
+    /* Battery power: release warm USB lease immediately. */
+    release_usb_lease_if_held();
+
+    if (bg_mode == ORCA_BG_USB_ONLY) {
+        /* Only poll opportunistically if radio is already connected (e.g. Always-On / linger). */
+        jot_net_status_t net = {};
+        jot_ts_get_net_status(&net);
+        if (!net.wifi_connected || net.ts_state != JOT_TS_CONNECTED) {
             mbedtls_platform_zeroize(out_cfg, sizeof(*out_cfg));
             return false;
         }
-    } else {
-        *out_interval_ms = ORCA_POLL_BATTERY_MS;
+        if (battery_valid && battery_pct < ORCA_POLL_MIN_BATTERY_PCT) {
+            mbedtls_platform_zeroize(out_cfg, sizeof(*out_cfg));
+            return false;
+        }
+        *out_interval_ms = ORCA_POLL_BATTERY_OPP_MS;
+        return true;
     }
+
+    /* ORCA_BG_BATTERY_5M: wake radio every 5 min (without waking screen) if battery >= 20%. */
+    if (battery_valid && battery_pct < ORCA_POLL_MIN_WAKE_BATT_PCT) {
+        mbedtls_platform_zeroize(out_cfg, sizeof(*out_cfg));
+        return false;
+    }
+    *out_interval_ms = ORCA_POLL_BATTERY_5M_MS;
+    *out_wake_poll_sleep = true;
     return true;
 }
 
@@ -193,11 +234,16 @@ static void orca_notify_task(void *arg)
 
     int64_t next_poll_us = 0;
     while (true) {
-        vTaskDelay(pdMS_TO_TICKS(ORCA_POLL_TICK_MS));
+        const uint32_t tick_ms = (power_service_is_screen_off() && !s_holding_usb_lease)
+                                     ? ORCA_POLL_TICK_SLEEP_MS
+                                     : ORCA_POLL_TICK_ACTIVE_MS;
+        vTaskDelay(pdMS_TO_TICKS(tick_ms));
 
         orca_config_t cfg;
-        uint32_t interval_ms = ORCA_POLL_BATTERY_MS;
-        if (!should_poll_now(&cfg, &interval_ms)) {
+        uint32_t interval_ms = ORCA_POLL_BATTERY_5M_MS;
+        bool wake_poll_sleep = false;
+        bool on_usb = false;
+        if (!should_poll_now(&cfg, &interval_ms, &wake_poll_sleep, &on_usb)) {
             continue;
         }
 
@@ -218,6 +264,24 @@ static void orca_notify_task(void *arg)
         s_abort_poll = false;
         atomic_store(&s_poll_in_flight, true);
 
+        bool temp_lease = false;
+        if (wake_poll_sleep || on_usb) {
+            if (wake_poll_sleep) {
+                temp_lease = true;
+                (void)net_session_acquire(NET_CLIENT_ORCA_BG, NET_LEVEL_TAILSCALE);
+            }
+            const esp_err_t net_err = net_session_wait_ready(
+                NET_LEVEL_TAILSCALE, 20000, &s_abort_poll);
+            if (net_err != ESP_OK) {
+                if (temp_lease) {
+                    (void)net_session_release(NET_CLIENT_ORCA_BG, NET_SESSION_BG_POLL_LINGER_MS);
+                }
+                mbedtls_platform_zeroize(&cfg, sizeof(cfg));
+                atomic_store(&s_poll_in_flight, false);
+                continue;
+            }
+        }
+
         orca_client_t *client = orca_client_create();
         if (client != NULL) {
             orca_summary_t *sum = (orca_summary_t *)heap_caps_calloc(
@@ -236,21 +300,26 @@ static void orca_notify_task(void *arg)
                 if (err == ESP_OK && !not_mod) {
                     s_last_rev = sum->rev;
                     orca_notify_set_badge_count(sum->needs_you_actionable);
-                    bool should_chime = false;
+                    bool should_alert = false;
                     if (sum->latest_ask.valid && sum->needs_you_actionable > 0) {
                         const bool is_new = orca_notify_check_and_seed_ask(
                             sum->latest_ask.uid, sum->latest_ask.event_id, false);
                         if (is_new) {
-                            should_chime = true;
+                            should_alert = true;
                         }
                     }
                     orca_notify_mark_seeded();
 
-                    if (should_chime && cfg.chime_enabled &&
+                    if (should_alert &&
                             !orca_backend_is_active() && !jot_backend_is_active()) {
                         ESP_LOGI(TAG, "New Orca ask: %s #%d",
                                  sum->latest_ask.bot, sum->latest_ask.number);
-                        (void)audio_session_play_chime();
+                        if (cfg.chime_enabled) {
+                            (void)audio_session_play_chime();
+                        }
+                        if (power_service_is_screen_off()) {
+                            power_service_wake(POWER_WAKE_NOTIFICATION);
+                        }
                     }
                 } else if (err != ESP_OK && !s_abort_poll) {
                     ESP_LOGD(TAG, "Bg summary poll skipped/failed: %s (http=%d)",
@@ -261,6 +330,9 @@ static void orca_notify_task(void *arg)
             orca_client_destroy(client);
         }
 
+        if (temp_lease) {
+            (void)net_session_release(NET_CLIENT_ORCA_BG, NET_SESSION_BG_POLL_LINGER_MS);
+        }
         mbedtls_platform_zeroize(&cfg, sizeof(cfg));
         atomic_store(&s_poll_in_flight, false);
     }

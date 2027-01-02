@@ -21,6 +21,8 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "mbedtls/platform_util.h"
+#include "net_session.h"
+#include "power_service.h"
 
 static const char *TAG = "jot_serial";
 
@@ -100,7 +102,10 @@ static void jot_health_task(void *arg)
     jot_serial_reply("target: %s:%u (fallback=%s) token=%s (%u bytes)\n",
                      host, (unsigned)port, fallback_ip, tok_set ? "set" : "not set", (unsigned)tok_len);
 
+    (void)net_session_acquire(NET_CLIENT_SERIAL_DIAG, NET_LEVEL_TAILSCALE);
+    (void)net_session_wait_ready(NET_LEVEL_TAILSCALE, 20000, NULL);
     (void)jot_backend_run_health_check(h);
+    (void)net_session_release(NET_CLIENT_SERIAL_DIAG, 10000);
 
     jot_serial_reply("wifi: connected=%d ip=%s\n",
                      (int)h->wifi_connected, h->wifi_ip[0] ? h->wifi_ip : "-");
@@ -173,9 +178,12 @@ static void jot_lists_task(void *arg)
     char schema[224] = {};
     char err_msg[JOT_ERR_MSG_MAX] = {};
 
+    (void)net_session_acquire(NET_CLIENT_SERIAL_DIAG, NET_LEVEL_TAILSCALE);
+    (void)net_session_wait_ready(NET_LEVEL_TAILSCALE, 20000, NULL);
     const esp_err_t err = jot_client_probe_lists(
         cfg, &http_status, &body_len, schema, sizeof(schema),
         &parsed_count, err_msg, sizeof(err_msg));
+    (void)net_session_release(NET_CLIENT_SERIAL_DIAG, 10000);
     mbedtls_platform_zeroize(cfg, sizeof(*cfg));
     free(cfg);
 
@@ -241,6 +249,60 @@ static void process_line(char *line)
         handle_health_check();
     } else if (strcasecmp(p, "jot_lists_check") == 0) {
         handle_lists_check();
+    } else if (strcasecmp(p, "power_status") == 0) {
+        power_service_snapshot_t pwr = {};
+        (void)power_service_get_snapshot(&pwr);
+        net_session_snapshot_t ns = {};
+        (void)net_session_get_snapshot(&ns);
+        char clients[64] = {};
+        net_session_format_clients(ns.active_wifi_mask, clients, sizeof(clients));
+        jot_serial_reply("=== Power Status ===\n");
+        jot_serial_reply("screen=%s bright=%u%% timeout=%us idle_ms=%lu inhibit=0x%lx wake=%s cpu_mhz=%lu\n",
+                         power_service_screen_state_label(pwr.screen_state),
+                         (unsigned)pwr.brightness_pct,
+                         (unsigned)pwr.timeout_sec,
+                         (unsigned long)pwr.idle_ms,
+                         (unsigned long)pwr.inhibit_mask,
+                         power_service_wake_reason_label(pwr.last_wake_reason),
+                         (unsigned long)pwr.cpu_mhz);
+        jot_serial_reply("net_mode=%s state=%s leases=%u (%s) linger_ms=%lu has_ssid=%d wifi_en=%d wifi_conn=%d ts_en=%d ts_conn=%d\n",
+                         net_session_mode_label(ns.mode),
+                         net_session_state_label(ns.state),
+                         (unsigned)ns.active_lease_count,
+                         clients,
+                         (unsigned long)ns.linger_remaining_ms,
+                         (int)ns.has_saved_ssid,
+                         (int)ns.wifi_enabled,
+                         (int)ns.wifi_connected,
+                         (int)ns.ts_enabled,
+                         (int)ns.ts_connected);
+        bool vbus = false, charging = false, batt_valid = false;
+        int batt_pct = -1;
+        (void)power_service_get_battery_info(&vbus, &charging, &batt_pct, &batt_valid);
+        jot_serial_reply("bg_sync=%s vbus=%d charging=%d batt=%d%% valid=%d free_int=%u min_int=%u free_psram=%u\n",
+                         power_service_bg_mode_label(pwr.bg_mode),
+                         (int)vbus, (int)charging, batt_pct, (int)batt_valid,
+                         (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                         (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                         (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        jot_serial_reply("====================\n");
+    } else if (strcasecmp(p, "power_sleep") == 0) {
+        power_service_sleep_now();
+        jot_serial_reply("power_sleep requested\n");
+    } else if (strcasecmp(p, "power_wake") == 0) {
+        power_service_wake(POWER_WAKE_SERIAL);
+        jot_serial_reply("power_wake requested\n");
+    } else if (strcasecmp(p, "net_mode") == 0) {
+        if (strcasecmp(arg, "on_demand") == 0) {
+            (void)net_session_set_mode(NET_MODE_ON_DEMAND);
+            jot_serial_reply("net_mode set to On-Demand\n");
+        } else if (strcasecmp(arg, "always_on") == 0) {
+            (void)net_session_set_mode(NET_MODE_ALWAYS_ON);
+            jot_serial_reply("net_mode set to Always On\n");
+        } else {
+            jot_serial_reply("net_mode=%s (usage: net_mode <on_demand|always_on>)\n",
+                             net_session_mode_label(net_session_get_mode()));
+        }
     } else if (strcasecmp(p, "jot_token") == 0) {
         if (*arg == '\0') {
             handle_token_status();

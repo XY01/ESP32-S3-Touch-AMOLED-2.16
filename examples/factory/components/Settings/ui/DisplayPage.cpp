@@ -1,6 +1,7 @@
 #include "DisplayPage.hpp"
 #include "SettingsUI.hpp"
 #include "esp_log.h"
+#include "power_service.h"
 #include "../Settings.hpp"
 
 #define ESP_UTILS_LOG_TAG "BS:DisplayPage"
@@ -62,12 +63,13 @@ namespace esp_brookesia::apps
         lv_obj_set_style_text_color(title, lv_color_hex(settings_ui::COLOR_PRIMARY_TEXT), LV_PART_MAIN);
         lv_obj_align(title, LV_ALIGN_TOP_LEFT, 0, 0);
 
-        int32_t value = factory_display_brightness_get();
+        int32_t value = power_service_get_brightness();
         if (value < 20) {
             value = 20;
         } else if (value > 100) {
             value = 100;
         }
+        current_brightness = value;
 
         label = lv_label_create(slider_container);
         lv_label_set_text_fmt(label, "%ld%%", static_cast<long>(value));
@@ -89,6 +91,31 @@ namespace esp_brookesia::apps
         lv_obj_set_style_pad_all(brightness_slider, 7, LV_PART_KNOB);
         lv_obj_set_style_radius(brightness_slider, LV_RADIUS_CIRCLE, LV_PART_KNOB);
         lv_obj_add_event_cb(brightness_slider, event_handler_cb, LV_EVENT_VALUE_CHANGED, this);
+        lv_obj_add_event_cb(brightness_slider, event_handler_cb, LV_EVENT_RELEASED, this);
+
+        lv_obj_t *to_row = lv_list_add_button(list1, nullptr, nullptr);
+        lv_obj_add_style(to_row, &style_list_btn, LV_PART_MAIN);
+        lv_obj_add_style(to_row, &style_list_btn_pressed, LV_STATE_PRESSED);
+        lv_obj_set_flex_align(to_row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+        lv_obj_t *to_name = lv_label_create(to_row);
+        lv_label_set_text(to_name, "Screen Timeout");
+        lv_obj_set_flex_grow(to_name, 1);
+        lv_obj_set_style_text_font(to_name, &lv_font_montserrat_20, LV_PART_MAIN);
+        lv_obj_set_style_text_color(to_name, lv_color_hex(settings_ui::COLOR_PRIMARY_TEXT), LV_PART_MAIN);
+
+        timeout_label = lv_label_create(to_row);
+        lv_label_set_text(timeout_label, power_service_format_timeout(power_service_get_timeout_sec()));
+        lv_obj_set_style_text_font(timeout_label, &lv_font_montserrat_20, LV_PART_MAIN);
+        lv_obj_set_style_text_color(timeout_label, lv_color_hex(settings_ui::COLOR_ACCENT), LV_PART_MAIN);
+
+        lv_obj_add_event_cb(to_row, [](lv_event_t *e) {
+            auto *self = static_cast<DisplayPage *>(lv_event_get_user_data(e));
+            const uint16_t next = power_service_cycle_timeout_sec();
+            if (self != nullptr && self->timeout_label != nullptr) {
+                lv_label_set_text(self->timeout_label, power_service_format_timeout(next));
+            }
+        }, LV_EVENT_CLICKED, this);
         return true;
     }
 
@@ -101,10 +128,12 @@ namespace esp_brookesia::apps
         }
 
         const int32_t value = lv_slider_get_value(slider);
+        instance->current_brightness = value;
         if (instance->label != nullptr) {
             lv_label_set_text_fmt(instance->label, "%ld%%", static_cast<long>(value));
         }
-        factory_display_brightness_set(value);
+        const bool persist = (lv_event_get_code(e) == LV_EVENT_RELEASED);
+        (void)power_service_set_brightness(static_cast<uint8_t>(value), persist);
     }
 
     bool DisplayPage::back()
@@ -119,9 +148,11 @@ namespace esp_brookesia::apps
         ESP_UTILS_LOGD("DisplayPage Close");
         if (page_root != nullptr)
         {
+            (void)power_service_set_brightness(static_cast<uint8_t>(current_brightness), true);
             lv_obj_del(page_root);
             page_root = nullptr;
             label = nullptr;
+            timeout_label = nullptr;
             list1 = nullptr;
             settings_ui::reset_list_styles(style_list, style_list_btn, style_list_text, style_list_btn_pressed);
         }

@@ -7,7 +7,7 @@ idf_component_register(
     SRCS  ${PROJ_SRCS_C} ${PROJ_SRCS_CPP}
     INCLUDE_DIRS ${PROJ_SRC}
     REQUIRES brookesia_core factory_io driver esp_wifi lwip audio_session app_fonts
-             system_status tailscale_service storage_service usb_storage esp_system esp_hw_support heap esp_timer
+             system_status tailscale_service power_service storage_service usb_storage esp_system esp_hw_support heap esp_timer
     PRIV_REQUIRES espressif__esp_lvgl_adapter esp_app_format spi_flash esp_psram
 )
 

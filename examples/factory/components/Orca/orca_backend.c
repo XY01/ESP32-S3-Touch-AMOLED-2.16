@@ -27,8 +27,10 @@
 #include "jot_client.h"
 #include "jot_ts_bridge.h"
 #include "mbedtls/platform_util.h"
+#include "net_session.h"
 #include "nvs.h"
 #include "orca_notify.h"
+#include "power_service.h"
 #include "storage_service.h"
 
 static const char *TAG = "orca_backend";
@@ -325,7 +327,7 @@ static void publish_config_locked(void)
     s_snap->port = s_cfg.port;
     s_snap->auto_ts = s_cfg.auto_ts;
     s_snap->chime_enabled = s_cfg.chime_enabled;
-    s_snap->bg_poll_enabled = s_cfg.bg_poll_enabled;
+    s_snap->bg_poll_enabled = (power_service_get_bg_mode() != ORCA_BG_OFF);
     s_snap->exclude_xrg = s_cfg.exclude_xrg;
 }
 
@@ -611,26 +613,17 @@ static void do_poll(bool force_lists)
         return;
     }
 
-    jot_net_status_t net = {};
-    jot_ts_get_net_status(&net);
-    if (!net.wifi_connected) {
-        mbedtls_platform_zeroize(&cfg, sizeof(cfg));
-        lock_state();
-        if (s_snap) {
-            s_snap->online = false;
-            s_snap->loading_feed = false;
-            if (force_lists) {
-                post_notice_locked("Wi-Fi disconnected", true);
-            }
-        }
-        unlock_state();
-        return;
-    }
-    if (cfg.auto_ts && !net.ts_enabled) {
-        (void)jot_ts_set_enabled(true);
-    }
+    const net_level_t req_level = cfg.auto_ts ? NET_LEVEL_TAILSCALE : NET_LEVEL_WIFI;
+    (void)net_session_acquire(NET_CLIENT_ORCA, req_level);
 
-    if (force_lists) {
+    net_session_snapshot_t ns = {};
+    (void)net_session_get_snapshot(&ns);
+    const bool need_wait = force_lists || (s_snap && !s_snap->initial_sync_done);
+    const bool is_starting = (ns.state == NET_SESSION_STARTING_WIFI ||
+                              ns.state == NET_SESSION_STARTING_TS ||
+                              ns.state == NET_SESSION_LINGERING);
+
+    if (force_lists || (need_wait && is_starting)) {
         lock_state();
         if (s_snap) {
             s_snap->loading_feed = true;
@@ -640,6 +633,40 @@ static void do_poll(bool force_lists)
     }
 
     s_abort_op_req = false;
+    if (need_wait) {
+        const esp_err_t wait_err = net_session_wait_ready(req_level, 15000, &s_abort_op_req);
+        if (wait_err != ESP_OK) {
+            mbedtls_platform_zeroize(&cfg, sizeof(cfg));
+            lock_state();
+            if (s_snap) {
+                s_snap->online = false;
+                s_snap->loading_feed = false;
+                if (!s_abort_op_req && force_lists) {
+                    post_notice_locked(
+                        wait_err == ESP_ERR_NOT_FOUND
+                            ? "No Wi-Fi configured - tap WLAN"
+                            : "Network not ready",
+                        true);
+                }
+            }
+            unlock_state();
+            return;
+        }
+    } else {
+        jot_net_status_t net = {};
+        jot_ts_get_net_status(&net);
+        if (!net.wifi_connected || (cfg.auto_ts && net.ts_state != JOT_TS_CONNECTED)) {
+            mbedtls_platform_zeroize(&cfg, sizeof(cfg));
+            lock_state();
+            if (s_snap) {
+                s_snap->online = false;
+                s_snap->loading_feed = false;
+            }
+            unlock_state();
+            return;
+        }
+    }
+
     orca_summary_t *sum = (orca_summary_t *)psram_calloc(1, sizeof(orca_summary_t));
     if (!sum) {
         mbedtls_platform_zeroize(&cfg, sizeof(cfg));
@@ -876,19 +903,6 @@ static void do_transcribe_wav(void)
         return;
     }
 
-    jot_net_status_t net = {};
-    jot_ts_get_net_status(&net);
-    if (!net.wifi_connected) {
-        mbedtls_platform_zeroize(jcfg, sizeof(*jcfg));
-        free(jcfg);
-        lock_state();
-        s_snap->error_is_wifi = true;
-        strlcpy(s_snap->error_msg, "Wi-Fi is disconnected", sizeof(s_snap->error_msg));
-        set_composer_locked(ORCA_COMPOSER_ERROR_TRANSCRIBE);
-        unlock_state();
-        return;
-    }
-
     s_abort_op_req = false;
     atomic_store(&s_progress_stage, ORCA_STT_STAGE_CONNECTING);
     atomic_store(&s_progress_pct, 0);
@@ -900,6 +914,27 @@ static void do_transcribe_wav(void)
     s_snap->last_http_status = 0;
     set_composer_locked(ORCA_COMPOSER_TRANSCRIBING);
     unlock_state();
+
+    (void)net_session_acquire(NET_CLIENT_ORCA, NET_LEVEL_TAILSCALE);
+    const esp_err_t net_err = net_session_wait_ready(NET_LEVEL_TAILSCALE, 15000, &s_abort_op_req);
+    if (net_err != ESP_OK) {
+        mbedtls_platform_zeroize(jcfg, sizeof(*jcfg));
+        free(jcfg);
+        lock_state();
+        if (s_abort_op_req) {
+            set_composer_locked(ORCA_COMPOSER_IDLE);
+        } else {
+            s_snap->error_is_wifi = true;
+            strlcpy(s_snap->error_msg,
+                    net_err == ESP_ERR_NOT_FOUND
+                        ? "No Wi-Fi configured - tap WLAN"
+                        : "Network not ready",
+                    sizeof(s_snap->error_msg));
+            set_composer_locked(ORCA_COMPOSER_ERROR_TRANSCRIBE);
+        }
+        unlock_state();
+        return;
+    }
 
     char *text_buf = (char *)psram_calloc(1, ORCA_TEXT_MAX);
     jot_client_t *jclient = jot_client_create();
@@ -1390,15 +1425,54 @@ esp_err_t orca_backend_open(void)
     s_snap->loading_feed = (s_cfg.token[0] != '\0');
     unlock_state();
 
+    /* Immediately start Wi-Fi (+ Tailscale) on Orca open before spawning orca_wrk. */
+    (void)net_session_acquire(
+        NET_CLIENT_ORCA, s_cfg.auto_ts ? NET_LEVEL_TAILSCALE : NET_LEVEL_WIFI);
+
     atomic_store(&s_orca_active, true);
     if (xTaskCreatePinnedToCore(
             orca_worker_task, "orca_wrk", ORCA_WORKER_STACK_BYTES,
             NULL, ORCA_WORKER_PRIO, &s_worker_task, PRO_CPU_NUM) != pdPASS) {
         s_worker_task = NULL;
         atomic_store(&s_orca_active, false);
+        (void)net_session_release(NET_CLIENT_ORCA, NET_SESSION_DEFAULT_LINGER_MS);
         return ESP_ERR_NO_MEM;
     }
 
+    enqueue_cmd(CMD_REFRESH_FORCE);
+    return ESP_OK;
+}
+
+esp_err_t orca_backend_resume(void)
+{
+    if (!s_snap || !s_cmd_queue || !s_events) {
+        return orca_backend_open();
+    }
+    if (!s_client) {
+        s_client = orca_client_create();
+        if (!s_client) {
+            return ESP_ERR_NO_MEM;
+        }
+    }
+
+    /* Immediately re-acquire lease (cancels 25 s linger if still warm). */
+    (void)net_session_acquire(
+        NET_CLIENT_ORCA, s_cfg.auto_ts ? NET_LEVEL_TAILSCALE : NET_LEVEL_WIFI);
+    atomic_store(&s_orca_active, true);
+
+    if (s_worker_task == NULL) {
+        xEventGroupClearBits(s_events, ORCA_WORKER_DONE_BIT);
+        s_stop_record_req = false;
+        s_cancel_record_req = false;
+        s_abort_op_req = false;
+        if (xTaskCreatePinnedToCore(
+                orca_worker_task, "orca_wrk", ORCA_WORKER_STACK_BYTES,
+                NULL, ORCA_WORKER_PRIO, &s_worker_task, PRO_CPU_NUM) != pdPASS) {
+            s_worker_task = NULL;
+            atomic_store(&s_orca_active, false);
+            return ESP_ERR_NO_MEM;
+        }
+    }
     enqueue_cmd(CMD_REFRESH_FORCE);
     return ESP_OK;
 }
@@ -1411,6 +1485,17 @@ void orca_backend_pause(void)
             vTaskDelay(pdMS_TO_TICKS(10));
         }
     }
+    /* Stop orca_wrk on Home swipe to free 10 KB internal SRAM and stop 5 s bg polling,
+     * while preserving PSRAM snapshot/asks/inflight/detail for instant resume. */
+    if (s_worker_task != NULL) {
+        s_abort_op_req = true;
+        orca_cmd_t exit_cmd = { .type = CMD_EXIT };
+        (void)xQueueSend(s_cmd_queue, &exit_cmd, pdMS_TO_TICKS(100));
+        (void)xEventGroupWaitBits(s_events, ORCA_WORKER_DONE_BIT, pdTRUE, pdFALSE,
+                                  pdMS_TO_TICKS(2000));
+    }
+    atomic_store(&s_orca_active, false);
+    (void)net_session_release(NET_CLIENT_ORCA, NET_SESSION_DEFAULT_LINGER_MS);
 }
 
 void orca_backend_close(void)
@@ -1424,6 +1509,7 @@ void orca_backend_close(void)
                                   pdMS_TO_TICKS(4000));
     }
     atomic_store(&s_orca_active, false);
+    (void)net_session_release(NET_CLIENT_ORCA, NET_SESSION_DEFAULT_LINGER_MS);
     orca_client_destroy(s_client);
     s_client = NULL;
     free_wav_buffer();
@@ -1798,6 +1884,13 @@ esp_err_t orca_backend_set_flags(bool auto_ts, bool chime, bool bg_poll, bool ex
         s_cfg = updated;
         publish_config_locked();
         unlock_state();
+        /* Sync bg_poll toggle with power_service bg_sync mode (preserving BATTERY_5M if enabled). */
+        const orca_bg_mode_t cur_bg = power_service_get_bg_mode();
+        if (!bg_poll && cur_bg != ORCA_BG_OFF) {
+            (void)power_service_set_bg_mode(ORCA_BG_OFF);
+        } else if (bg_poll && cur_bg == ORCA_BG_OFF) {
+            (void)power_service_set_bg_mode(ORCA_BG_USB_ONLY);
+        }
         if (excl_changed) {
             s_last_rev = -1;
             if (s_worker_task) {

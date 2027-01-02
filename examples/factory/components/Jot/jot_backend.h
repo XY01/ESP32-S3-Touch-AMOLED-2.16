@@ -139,6 +139,7 @@ typedef struct {
 } jot_bot_snapshot_t;
 
 esp_err_t jot_backend_start(void);
+esp_err_t jot_backend_resume(void);
 void jot_backend_pause(void);
 void jot_backend_stop(void);
 

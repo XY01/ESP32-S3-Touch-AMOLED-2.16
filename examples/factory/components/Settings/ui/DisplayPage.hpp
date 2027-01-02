@@ -23,7 +23,9 @@ private:
     static DisplayPage *_instance;
     lv_obj_t *page_root;
     lv_obj_t *label;
+    lv_obj_t *timeout_label = nullptr;
     lv_obj_t *list1;
+    int32_t current_brightness = 80;
     lv_style_t style_list;
     lv_style_t style_list_btn;
     lv_style_t style_list_text;

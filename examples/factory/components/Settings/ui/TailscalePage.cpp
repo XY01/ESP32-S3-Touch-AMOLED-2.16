@@ -10,6 +10,8 @@
 #include <cstring>
 
 #include "../Settings.hpp"
+#include "net_session.h"
+#include "power_service.h"
 #include "tailscale_service.hpp"
 
 #ifdef ESP_UTILS_LOG_TAG
@@ -210,6 +212,7 @@ bool TailscalePage::back()
 bool TailscalePage::close()
 {
     ESP_UTILS_LOGD("TailscalePage Close");
+    power_service_set_inhibit(POWER_INHIBIT_QR_LOGIN, false);
     if (refresh_timer != nullptr) {
         lv_timer_delete(refresh_timer);
         refresh_timer = nullptr;
@@ -269,7 +272,11 @@ void TailscalePage::createUi()
         }
         lv_obj_t *sw = static_cast<lv_obj_t *>(lv_event_get_target(e));
         const bool checked = lv_obj_has_state(sw, LV_STATE_CHECKED);
-        brookesia::tailscale_service::set_enabled(checked);
+        if (checked) {
+            (void)net_session_acquire(NET_CLIENT_MANUAL_TS, NET_LEVEL_TAILSCALE);
+        } else {
+            (void)net_session_release(NET_CLIENT_MANUAL_TS, 0);
+        }
         self->refreshValues();
     }, this, &enable_switch);
 
@@ -315,6 +322,7 @@ void TailscalePage::createUi()
         lv_obj_t *sw = static_cast<lv_obj_t *>(lv_event_get_target(e));
         const bool checked = lv_obj_has_state(sw, LV_STATE_CHECKED);
         brookesia::tailscale_service::set_auto_start(checked);
+        net_session_notify_autostart_changed(checked);
         self->refreshValues();
     }, this, &autostart_switch);
 
@@ -665,11 +673,13 @@ void TailscalePage::openQrOverlay(const char *url)
     if (qr_url_label != nullptr) {
         lv_label_set_text(qr_url_label, url);
     }
+    power_service_set_inhibit(POWER_INHIBIT_QR_LOGIN, true);
     lv_obj_remove_flag(qr_overlay, LV_OBJ_FLAG_HIDDEN);
 }
 
 void TailscalePage::closeQrOverlay()
 {
+    power_service_set_inhibit(POWER_INHIBIT_QR_LOGIN, false);
     if (qr_overlay != nullptr) {
         lv_obj_add_flag(qr_overlay, LV_OBJ_FLAG_HIDDEN);
     }

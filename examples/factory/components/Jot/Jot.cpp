@@ -14,6 +14,7 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "jot_ts_bridge.h"
+#include "net_session.h"
 
 LV_IMG_DECLARE(img_app_jot);
 
@@ -304,6 +305,7 @@ bool Jot::pause(void)
 
 bool Jot::resume(void)
 {
+    (void)jot_backend_resume();
     if (_timer != nullptr) {
         lv_timer_resume(_timer);
     }
@@ -688,12 +690,22 @@ void Jot::updateTopStatus(void)
     }
     jot_net_status_t net = {};
     jot_ts_get_net_status(&net);
+    net_session_snapshot_t ns = {};
+    (void)net_session_get_snapshot(&ns);
 
     uint32_t dot_col = COL_ERR;
     const char *label = "VPN Off";
     if (!net.wifi_connected) {
-        dot_col = COL_ERR;
-        label = "No Wi-Fi";
+        if (ns.state == NET_SESSION_STARTING_WIFI || ns.state == NET_SESSION_STARTING_TS) {
+            dot_col = COL_AMBER;
+            label = "Starting...";
+        } else if (ns.state == NET_SESSION_NO_WIFI_CREDS) {
+            dot_col = COL_ERR;
+            label = "No Wi-Fi";
+        } else {
+            dot_col = COL_ERR;
+            label = "No Wi-Fi";
+        }
     } else {
         switch (net.ts_state) {
         case JOT_TS_CONNECTED:
@@ -2570,7 +2582,7 @@ void Jot::open_wlan_cb(lv_event_t *e)
 void Jot::enable_ts_cb(lv_event_t *e)
 {
     (void)e;
-    (void)jot_ts_set_enabled(true);
+    (void)net_session_acquire(NET_CLIENT_JOT, NET_LEVEL_TAILSCALE);
 }
 
 void Jot::cfg_ts_switch_cb(lv_event_t *e)
@@ -2580,7 +2592,7 @@ void Jot::cfg_ts_switch_cb(lv_event_t *e)
         return;
     }
     const bool checked = lv_obj_has_state(self->_cfg_ts_switch, LV_STATE_CHECKED);
-    (void)jot_ts_set_enabled(checked);
+    (void)net_session_acquire(NET_CLIENT_JOT, checked ? NET_LEVEL_TAILSCALE : NET_LEVEL_WIFI);
 }
 
 void Jot::cfg_close_cb(lv_event_t *e)

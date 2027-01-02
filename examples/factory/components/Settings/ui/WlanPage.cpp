@@ -2,6 +2,7 @@
 #include "../Settings.hpp"
 #include "SettingsUI.hpp"
 #include "app_fonts.h"
+#include "net_session.h"
 #include "system_status.hpp"
 
 #define ESP_UTILS_LOG_TAG "BS:WlanPage"
@@ -124,13 +125,17 @@ namespace esp_brookesia::apps
         portEXIT_CRITICAL(&sta_snapshot_mux);
 
         brookesia::system_status::Snapshot system_snapshot = {};
-        if (brookesia::system_status::get_snapshot(system_snapshot)) {
+        const bool is_redirect = Settings::requestInstance()->isWlanRedirectActive();
+        if (is_redirect) {
+            (void)net_session_acquire(NET_CLIENT_WLAN_UI, NET_LEVEL_WIFI);
+            wifi_enabled = true;
+            _nvs_param_map[NVS_KEY_WIFI_ENABLE] = true;
+        } else if (brookesia::system_status::get_snapshot(system_snapshot)) {
             wifi_enabled = system_snapshot.wifi_enabled;
             _nvs_param_map[NVS_KEY_WIFI_ENABLE] = system_snapshot.wifi_enabled;
         } else {
             _nvs_param_map[NVS_KEY_WIFI_ENABLE] = false;
-            loadNvsParam();
-            wifi_enabled = _nvs_param_map[NVS_KEY_WIFI_ENABLE];
+            wifi_enabled = false;
         }
 
         start_wifi_events();
@@ -213,6 +218,7 @@ namespace esp_brookesia::apps
 
         if(wifi_events_registered)
             stop_wifi_events();
+        (void)net_session_release(NET_CLIENT_WLAN_UI, NET_SESSION_DEFAULT_LINGER_MS);
         if (page_root != nullptr)
         {
             lv_obj_del(page_root);
@@ -970,7 +976,8 @@ namespace esp_brookesia::apps
         {
             const WorkerCommand command = self->pending_command.exchange(WorkerCommand::NONE);
             if (command == WorkerCommand::ENABLE) {
-                const esp_err_t ret = brookesia::system_status::set_wifi_enabled(true);
+                (void)net_session_acquire(NET_CLIENT_WLAN_UI, NET_LEVEL_WIFI);
+                const esp_err_t ret = brookesia::system_status::set_wifi_runtime_enabled(true);
                 if (ret != ESP_OK) {
                     ESP_UTILS_LOGW("Enable resident Wi-Fi service failed: %s", esp_err_to_name(ret));
                     self->wifi_enabled = false;
@@ -980,22 +987,22 @@ namespace esp_brookesia::apps
                     self->Wifi_state = WIFIOPEN;
                 }
             } else if (command == WorkerCommand::DISABLE) {
-                const esp_err_t ret = brookesia::system_status::set_wifi_enabled(false);
+                const esp_err_t ret = net_session_user_force_off();
                 if (ret != ESP_OK) {
-                    ESP_UTILS_LOGW("Disable resident Wi-Fi service failed: %s", esp_err_to_name(ret));
+                    ESP_UTILS_LOGW("Force off Wi-Fi failed: %s", esp_err_to_name(ret));
                 }
                 self->Wifi_state = WIFICLOSE;
             } else if (command == WorkerCommand::RESCAN && self->wifi_enabled.load()) {
                 self->Wifi_state = WIFIOPEN;
             } else if (command == WorkerCommand::FORGET) {
-                esp_err_t ret = brookesia::system_status::set_wifi_enabled(false);
+                esp_err_t ret = brookesia::system_status::set_wifi_runtime_enabled(false);
                 if (ret == ESP_OK) {
                     // Only remove the saved station credentials.
                     wifi_config_t empty = {};
                     ret = esp_wifi_set_config(WIFI_IF_STA, &empty);
                 }
                 if (ret == ESP_OK && self->wifi_enabled.load()) {
-                    ret = brookesia::system_status::set_wifi_enabled(true);
+                    ret = brookesia::system_status::set_wifi_runtime_enabled(true);
                 }
                 if (ret != ESP_OK) {
                     ESP_UTILS_LOGW("Forget saved Wi-Fi network failed: %s", esp_err_to_name(ret));

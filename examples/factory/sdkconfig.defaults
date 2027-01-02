@@ -133,3 +133,11 @@ CONFIG_ESP_LVGL_ADAPTER_LVGL_THREAD_STACK_IN_PSRAM=y
 # CONFIG_MBEDTLS_INTERNAL_MEM_ALLOC is not set
 
 CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y
+
+# Dynamic Frequency Scaling (240 MHz active <-> 40 MHz XTAL screen-off doze).
+# Keep tickless light-sleep and CPU retention disabled on ESP32-S3 to preserve
+# USB-Serial/JTAG console enumeration and save ~17.6 KB internal SRAM.
+CONFIG_PM_ENABLE=y
+# CONFIG_PM_DFS_INIT_AUTO is not set
+# CONFIG_FREERTOS_USE_TICKLESS_IDLE is not set
+# CONFIG_PM_POWER_DOWN_CPU_IN_LIGHT_SLEEP is not set

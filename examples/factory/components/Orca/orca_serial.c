@@ -19,6 +19,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "jot_backend.h"
+#include "net_session.h"
 
 static const char *TAG = "orca_serial";
 
@@ -81,7 +82,10 @@ static void orca_health_task(void *arg)
     orca_replyf("target: %s:%u (fallback=%s) token=%s (%u bytes)\n",
                 host, (unsigned)port, fallback_ip, tok_set ? "set" : "not set", (unsigned)tok_len);
 
+    (void)net_session_acquire(NET_CLIENT_SERIAL_DIAG, NET_LEVEL_TAILSCALE);
+    (void)net_session_wait_ready(NET_LEVEL_TAILSCALE, 20000, NULL);
     (void)orca_backend_run_health_check(h);
+    (void)net_session_release(NET_CLIENT_SERIAL_DIAG, 10000);
 
     orca_replyf("wifi: connected=%d ip=%s\n",
                 (int)h->wifi_connected, h->wifi_ip[0] ? h->wifi_ip : "-");

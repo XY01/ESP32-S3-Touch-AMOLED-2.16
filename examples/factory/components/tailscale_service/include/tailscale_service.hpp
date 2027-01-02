@@ -143,6 +143,12 @@ esp_err_t get_peer_diagnostics(
     const char *fallback_ip,
     PeerDiagnostics &out);
 
+/**
+ * Request an eager WireGuard handshake with the configured priority peer
+ * (100.92.148.41) if Tailscale is connected and the session is not yet up.
+ */
+void kick_priority_peer();
+
 /** Short human-readable label for a State value. */
 const char *state_label(State state);
 

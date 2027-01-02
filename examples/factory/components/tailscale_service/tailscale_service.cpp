@@ -191,12 +191,10 @@ public:
         initialized_.store(true);
         publish_config_to_snapshot();
 
-        if (config_.auto_start) {
-            ESP_LOGI(TAG, "Auto-start enabled in NVS; arming Tailscale");
-            set_enabled(true);
-        } else {
-            ESP_LOGI(TAG, "Initialized (on-demand, idle; 0 VPN tasks running)");
-        }
+        // Defer auto-start to net_session_init() so Wi-Fi and Tailscale are
+        // coordinated together when config_.auto_start is true.
+        ESP_LOGI(TAG, "Initialized (auto_start=%s; waiting for net_session)",
+                 config_.auto_start ? "true" : "false");
         return ESP_OK;
     }
 
@@ -656,7 +654,27 @@ public:
             xSemaphoreGive(ml_mutex_);
 
             if (!connected) {
-                return ESP_ERR_INVALID_STATE;
+                Snapshot snap = {};
+                portENTER_CRITICAL(&snap_mux_);
+                snap = snapshot_;
+                portEXIT_CRITICAL(&snap_mux_);
+                const bool fatal =
+                    !desired_enabled_.load() ||
+                    snap.state == State::OFF ||
+                    snap.state == State::STOPPING ||
+                    snap.state == State::AUTH_FAILED ||
+                    snap.state == State::NEEDS_LOGIN ||
+                    snap.state == State::ERROR;
+                if (fatal) {
+                    return ESP_ERR_INVALID_STATE;
+                }
+                if ((xTaskGetTickCount() - start_tick) >= timeout_ticks) {
+                    ESP_LOGW(TAG, "Timed out waiting for Tailscale CONNECTED (state=%s)",
+                             state_label(snap.state));
+                    return ESP_ERR_TIMEOUT;
+                }
+                vTaskDelay(pdMS_TO_TICKS(200));
+                continue;
             }
             if (!peer_found || peer_ip == 0) {
                 ESP_LOGW(TAG, "Peer %s (fallback=%s) not in peer table (peer_count=%d)",
@@ -745,6 +763,37 @@ public:
 
             vTaskDelay(pdMS_TO_TICKS(200));
         }
+    }
+
+    void kick_priority_peer()
+    {
+        if (!initialized_.load() || ml_mutex_ == nullptr) {
+            return;
+        }
+        if (xSemaphoreTake(ml_mutex_, pdMS_TO_TICKS(50)) != pdTRUE) {
+            return;
+        }
+        microlink_t *ml = ml_;
+        if (ml != nullptr && microlink_is_connected(ml)) {
+            const uint32_t target_ip = microlink_parse_ip(DEFAULT_PRIORITY_PEER_IP);
+            if (target_ip != 0 && !ml_wg_mgr_peer_is_up(ml, target_ip)) {
+                for (int i = 0; i < ml->peer_count && i < ML_MAX_PEERS; ++i) {
+                    if (ml->peers[i].active && ml->peers[i].vpn_ip == target_ip) {
+                        esp_err_t hs_err = ml_wg_mgr_post_request(
+                            ml, ml_peer_update_t::ML_PEER_REQ_HANDSHAKE, target_ip);
+                        ml_wg_mgr_wake(ml);
+                        if (hs_err != ESP_OK) {
+                            ESP_LOGW(TAG, "Priority peer kick failed: %s", esp_err_to_name(hs_err));
+                        } else {
+                            ESP_LOGI(TAG, "Kicked WG handshake for priority peer %s",
+                                     DEFAULT_PRIORITY_PEER_IP);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        xSemaphoreGive(ml_mutex_);
     }
 
     esp_err_t reset_keys()
@@ -959,6 +1008,7 @@ private:
 
         if (mapped == State::CONNECTED && ml != nullptr) {
             refresh_peer_stats(ml);
+            kick_priority_peer();
         }
     }
 
@@ -1268,6 +1318,11 @@ esp_err_t get_peer_diagnostics(
     PeerDiagnostics &out)
 {
     return service().get_peer_diagnostics(hostname, fallback_ip, out);
+}
+
+void kick_priority_peer()
+{
+    service().kick_priority_peer();
 }
 
 const char *state_label(State state)

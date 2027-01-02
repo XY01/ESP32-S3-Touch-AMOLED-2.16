@@ -5,6 +5,8 @@
 #include "esp_check.h"
 #include "esp_lcd_panel_io.h"
 #include "esp_spiffs.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "dev_display_lcd.h"
 #include "dev_fs_fat.h"
 #include "dev_lcd_touch.h"
@@ -110,6 +112,53 @@ esp_err_t factory_display_backlight_on(void)
 esp_err_t factory_display_backlight_off(void)
 {
     return factory_display_brightness_set(0);
+}
+
+esp_err_t factory_display_sleep_enter(void)
+{
+    ESP_RETURN_ON_FALSE(s_lcd && s_lcd->panel_handle && s_lcd->io_handle,
+                        ESP_ERR_INVALID_STATE, TAG, "Display not initialized");
+    /* Caller must hold esp_lv_adapter paused so QSPI is completely idle. */
+    esp_err_t ret = esp_lcd_panel_disp_on_off(s_lcd->panel_handle, false);
+    if (ret != ESP_OK) {
+        ESP_LOGW(TAG, "CO5300 DISPOFF failed: %s", esp_err_to_name(ret));
+    }
+    vTaskDelay(pdMS_TO_TICKS(20));
+    /* CO5300 SLPIN (0x10) encoded as QSPI 8-bit command 0x02001000. */
+    esp_err_t slp_ret = esp_lcd_panel_io_tx_param(s_lcd->io_handle, 0x02001000, NULL, 0);
+    if (slp_ret != ESP_OK) {
+        ESP_LOGW(TAG, "CO5300 SLPIN failed: %s", esp_err_to_name(slp_ret));
+        return slp_ret;
+    }
+    return ret;
+}
+
+esp_err_t factory_display_sleep_exit(int brightness_percent)
+{
+    ESP_RETURN_ON_FALSE(s_lcd && s_lcd->panel_handle && s_lcd->io_handle,
+                        ESP_ERR_INVALID_STATE, TAG, "Display not initialized");
+    if (brightness_percent < 0) {
+        brightness_percent = 0;
+    } else if (brightness_percent > 100) {
+        brightness_percent = 100;
+    }
+    /* CO5300 SLPOUT (0x11) encoded as QSPI 8-bit command 0x02001100. */
+    esp_err_t ret = esp_lcd_panel_io_tx_param(s_lcd->io_handle, 0x02001100, NULL, 0);
+    if (ret != ESP_OK) {
+        ESP_LOGW(TAG, "CO5300 SLPOUT failed: %s", esp_err_to_name(ret));
+        return ret;
+    }
+    /* CO5300 datasheet requires 120 ms charge-pump stabilization after SLPOUT. */
+    vTaskDelay(pdMS_TO_TICKS(120));
+    esp_err_t disp_ret = esp_lcd_panel_disp_on_off(s_lcd->panel_handle, true);
+    if (disp_ret != ESP_OK) {
+        ESP_LOGW(TAG, "CO5300 DISPON failed: %s", esp_err_to_name(disp_ret));
+    }
+    esp_err_t bri_ret = factory_display_brightness_set(brightness_percent);
+    if (bri_ret != ESP_OK) {
+        return bri_ret;
+    }
+    return disp_ret;
 }
 
 esp_err_t factory_spiffs_mount(void)

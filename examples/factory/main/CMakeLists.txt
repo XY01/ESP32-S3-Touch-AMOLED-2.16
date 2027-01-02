@@ -10,6 +10,7 @@ idf_component_register(
         Jot
         Motion
         Orca
+        power_service
         rtc_service
         Settings
         SpecAnalyzer

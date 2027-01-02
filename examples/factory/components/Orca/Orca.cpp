@@ -34,7 +34,8 @@ extern "C" bool orca_sys_get_power(bool *out_charging, int *out_battery_pct, boo
         return false;
     }
     if (out_charging) {
-        *out_charging = sys.charging;
+        /* Treat 100%-charged USB standby (vbus_present == true) as external power. */
+        *out_charging = sys.vbus_present || sys.charging;
     }
     if (out_battery_pct) {
         *out_battery_pct = sys.battery_percent;
@@ -458,6 +459,7 @@ bool Orca::pause(void)
 
 bool Orca::resume(void)
 {
+    (void)orca_backend_resume();
     if (_timer != nullptr) {
         lv_timer_resume(_timer);
     }
@@ -881,7 +883,9 @@ void Orca::updateLinkDot(const orca_snapshot_t &snap)
     jot_net_status_t net = {};
     jot_ts_get_net_status(&net);
     uint32_t col = COL_RED;
-    if (!net.wifi_connected) {
+    if (snap.loading_feed && !net.wifi_connected) {
+        col = COL_AMBER;
+    } else if (!net.wifi_connected) {
         col = COL_RED;
     } else if (net.ts_state != JOT_TS_CONNECTED) {
         col = COL_AMBER;

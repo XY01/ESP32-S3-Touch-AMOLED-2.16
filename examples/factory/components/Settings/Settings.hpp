@@ -32,6 +32,7 @@ namespace esp_brookesia::apps
         static bool openWlan(int return_app_id);
         /** Cancel an outstanding WLAN redirect. A negative id cancels any redirect. */
         static void cancelWlan(int return_app_id = -1);
+        bool isWlanRedirectActive() const { return wlan_redirect_active; }
         ~Settings();
         bool run(void) override;
         void showRootPage();

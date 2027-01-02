@@ -27,6 +27,7 @@ struct Snapshot {
     bool battery_valid = false;
     bool battery_present = false;
     int battery_percent = -1;
+    bool vbus_present = false;
     bool charging = false;
     BatteryPowerState battery_power_state = BatteryPowerState::UNKNOWN;
     uint8_t charger_status = 0;
@@ -60,6 +61,26 @@ bool get_snapshot(Snapshot &snapshot);
  * directly.
  */
 esp_err_t set_wifi_enabled(bool enabled);
+
+/**
+ * Enable or disable Wi-Fi STA in RAM only (no NVS write).
+ * Used by net_session for on-demand radio power management.
+ */
+esp_err_t set_wifi_runtime_enabled(bool enabled);
+
+/** Return true if ESP-IDF Wi-Fi STA has a non-empty saved SSID. */
+bool has_saved_wifi_credentials();
+
+/**
+ * Switch monitor polling between active (refresh_period_ms + StatusBar updates)
+ * and low-power screen-off (5000 ms notification-interruptible poll, no LVGL lock).
+ */
+esp_err_t set_low_power_poll(bool low_power);
+
+/**
+ * Register a fallback callback invoked when AXP2101 INTSTS2 reports PKEY_SHORT_IRQ.
+ */
+void set_pwr_key_callback(void (*cb)(void));
 
 /**
  * Scan from a worker task, serialized with STA connect and reconnect.

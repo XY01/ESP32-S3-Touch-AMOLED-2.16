@@ -14,6 +14,7 @@ idf_component_register(
         storage_service
         tailscale_service
         system_status
+        power_service
         app_fonts
         nvs_flash
     PRIV_REQUIRES

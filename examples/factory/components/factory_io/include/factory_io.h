@@ -23,6 +23,8 @@ esp_err_t factory_display_brightness_set(int brightness_percent);
 int factory_display_brightness_get(void);
 esp_err_t factory_display_backlight_on(void);
 esp_err_t factory_display_backlight_off(void);
+esp_err_t factory_display_sleep_enter(void);
+esp_err_t factory_display_sleep_exit(int brightness_percent);
 esp_err_t factory_spiffs_mount(void);
 
 extern sdmmc_card_t *factory_sdcard;

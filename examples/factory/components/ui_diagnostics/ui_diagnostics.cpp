@@ -13,6 +13,7 @@
 
 #include "driver/usb_serial_jtag.h"
 #include "audio_session.h"
+#include "power_service.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_lv_adapter.h"
@@ -664,18 +665,25 @@ void process_command(char *line)
     if (strcmp(command, "help") == 0) {
         reply("UIDIAG HELP apps|run <id|name>|close <id|name>|home|back|tap <x> <y>|drag <x1> <y1> <x2> <y2>|capture|stats|audio_probe\n");
     } else if (strcmp(command, "apps") == 0) {
+        power_service_wake(POWER_WAKE_SERIAL);
         if (!submit_async_command(AsyncCommand::APPS)) reply("UIDIAG ERR async\n");
     } else if (strcmp(command, "run") == 0 && arg1 != nullptr) {
+        power_service_wake(POWER_WAKE_SERIAL);
         if (!submit_async_command(AsyncCommand::RUN, arg1)) reply("UIDIAG ERR async\n");
     } else if (strcmp(command, "close") == 0 && arg1 != nullptr) {
+        power_service_wake(POWER_WAKE_SERIAL);
         if (!submit_async_command(AsyncCommand::CLOSE, arg1)) reply("UIDIAG ERR async\n");
     } else if (strcmp(command, "home") == 0) {
+        power_service_wake(POWER_WAKE_SERIAL);
         if (!submit_async_command(AsyncCommand::HOME)) reply("UIDIAG ERR async\n");
     } else if (strcmp(command, "back") == 0) {
+        power_service_wake(POWER_WAKE_SERIAL);
         if (!submit_async_command(AsyncCommand::BACK)) reply("UIDIAG ERR async\n");
     } else if (strcmp(command, "tap") == 0 || strcmp(command, "drag") == 0) {
+        power_service_wake(POWER_WAKE_SERIAL);
         command_pointer(command, arg1, arg2, arg3, arg4);
     } else if (strcmp(command, "capture") == 0) {
+        power_service_wake(POWER_WAKE_SERIAL);
         if (!submit_async_command(AsyncCommand::CAPTURE)) reply("UIDIAG ERR async\n");
     } else if (strcmp(command, "stats") == 0) {
         command_stats();

@@ -30,6 +30,8 @@
 #include "Orca.hpp"
 #include "orca_backend.h"
 #include "orca_notify.h"
+#include "net_session.h"
+#include "power_service.h"
 #include "Settings.hpp"
 #include "SpecAnalyzer.hpp"
 #include "VoiceRecorder.hpp"
@@ -405,8 +407,11 @@ void co5300_flush_area(lv_event_t *event)
     area->y2 = ((area->y2 >> 1) << 1) + 1;
 }
 
-lv_display_t *start_brookesia_display()
+lv_display_t *start_brookesia_display(lv_indev_t **out_touch_indev)
 {
+    if (out_touch_indev != nullptr) {
+        *out_touch_indev = nullptr;
+    }
     esp_lv_adapter_config_t adapter_config = ESP_LV_ADAPTER_DEFAULT_CONFIG();
     adapter_config.task_stack_size = BROOKESIA_LVGL_TASK_STACK_SIZE;
     // Keep UI callbacks off the core feeding the I2S peripherals.
@@ -454,8 +459,12 @@ lv_display_t *start_brookesia_display()
     }
     const esp_lv_adapter_touch_config_t touch_config =
         ESP_LV_ADAPTER_TOUCH_DEFAULT_CONFIG(display, touch);
-    if (esp_lv_adapter_register_touch(&touch_config) == nullptr) {
+    lv_indev_t *touch_indev = esp_lv_adapter_register_touch(&touch_config);
+    if (touch_indev == nullptr) {
         return nullptr;
+    }
+    if (out_touch_indev != nullptr) {
+        *out_touch_indev = touch_indev;
     }
 
     // Match the P4 reference startup sequence: keep the panel dark until the
@@ -506,12 +515,18 @@ void update_desktop_status(lv_timer_t *timer)
 extern "C" void app_main(void)
 {
     ESP_UTILS_LOGI("Starting ESP32-S3-Touch-AMOLED-2.16 Brookesia firmware");
-    lv_display_t *display = start_brookesia_display();
+    lv_indev_t *touch_indev = nullptr;
+    lv_display_t *display = start_brookesia_display(&touch_indev);
     ESP_UTILS_CHECK_NULL_EXIT(display, "Start display failed");
 
     if (usb_storage_boot()) {
         return;
     }
+
+    // Initialize NVS early so saved screen brightness is applied on the very
+    // first lit frame instead of flashing at 100%.
+    ESP_UTILS_CHECK_ERROR_EXIT(init_nvs(), "Initialize NVS failed");
+    (void)power_service_init_early();
 
     LvLock::registerCallbacks([](int timeout_ms) {
         // Keep the signed timeout intact: esp_lv_adapter_lock() treats every
@@ -543,7 +558,7 @@ extern "C" void app_main(void)
 
     // Give the SPI display one complete frame before revealing the AMOLED.
     vTaskDelay(pdMS_TO_TICKS(50));
-    const esp_err_t backlight_result = factory_display_backlight_on();
+    const esp_err_t backlight_result = factory_display_brightness_set(power_service_get_brightness());
     if (backlight_result != ESP_OK) {
         ESP_UTILS_LOGW("Turn display on failed: %s", esp_err_to_name(backlight_result));
     }
@@ -551,7 +566,6 @@ extern "C" void app_main(void)
     BootLoadingFailureGuard boot_failure_guard(boot_loading, display);
 
     refresh_boot_loading(boot_loading, "Initializing settings...", 14);
-    ESP_UTILS_CHECK_ERROR_EXIT(init_nvs(), "Initialize NVS failed");
 
     refresh_boot_loading(boot_loading, "Synchronizing RTC...", 18);
     const esp_err_t rtc_result = rtc_service_init();
@@ -659,6 +673,13 @@ extern "C" void app_main(void)
         );
     }
 
+    const esp_err_t net_session_result = net_session_init();
+    if (net_session_result != ESP_OK) {
+        ESP_UTILS_LOGW(
+            "net_session unavailable: %s", esp_err_to_name(net_session_result)
+        );
+    }
+
     const esp_err_t orca_init_result = orca_backend_init();
     if (orca_init_result == ESP_OK) {
         LvLockGuard gui_guard;
@@ -683,6 +704,10 @@ extern "C" void app_main(void)
     // Wi-Fi callbacks and the status bar service are now initialized, so user
     // interaction can safely enter Settings or launch an application.
     input_guard.enable();
+    const esp_err_t pwr_result = power_service_start(display, touch_indev);
+    if (pwr_result != ESP_OK) {
+        ESP_UTILS_LOGW("power_service unavailable: %s", esp_err_to_name(pwr_result));
+    }
     ESP_UTILS_LOGI(
         "Brookesia firmware is ready (free internal=%u B, min internal=%u B, free PSRAM=%u B)",
         static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),

@@ -31,10 +31,14 @@ constexpr char TAG[] = "system_status";
 constexpr uint16_t AXP2101_I2C_ADDRESS = 0x34;
 constexpr uint8_t AXP2101_STATUS1_REG = 0x00;
 constexpr uint8_t AXP2101_IC_TYPE_REG = 0x03;
+constexpr uint8_t AXP2101_INTEN2_REG = 0x41;
+constexpr uint8_t AXP2101_INTSTS2_REG = 0x49;
+constexpr uint8_t AXP2101_PKEY_SHORT_IRQ_BIT = (1U << 3);
 constexpr uint8_t AXP2101_BATTERY_PERCENT_REG = 0xA4;
 constexpr uint8_t AXP2101_CHIP_ID = 0x4A;
 
 constexpr uint32_t AXP2101_I2C_SPEED_HZ = 400000;
+constexpr uint32_t LOW_POWER_POLL_PERIOD_MS = 5000;
 constexpr int I2C_TIMEOUT_MS = 100;
 constexpr uint32_t MONITOR_STOP_TIMEOUT_MS = 4000;
 constexpr unsigned BATTERY_TRANSIENT_ERROR_LIMIT = 3;
@@ -105,12 +109,9 @@ public:
             return result;
         }
 
-        bool wifi_enabled = false;
-        result = loadWifiEnabled(wifi_enabled);
-        if (result != ESP_OK) {
-            ESP_LOGW(TAG, "Read persisted Wi-Fi state failed: %s", esp_err_to_name(result));
-            wifi_enabled = false;
-        }
+        // Boot with Wi-Fi STA disabled; net_session_init() immediately applies
+        // Always-On or tailscale.auto_start if configured.
+        const bool wifi_enabled = false;
 
         const esp_err_t pmu_result = tryInitializePmu();
         if (pmu_result != ESP_OK) {
@@ -210,6 +211,9 @@ public:
         // task is deliberately allowed to finish any bounded I2C transaction;
         // deleting it while the shared BSP bus is locked can corrupt the bus.
         unregisterEventHandlers();
+        if (TaskHandle_t task = _task.load()) {
+            xTaskNotifyGive(task);
+        }
 
         const TickType_t poll_delay = pdMS_TO_TICKS(10);
         const unsigned poll_count = MONITOR_STOP_TIMEOUT_MS / 10;
@@ -241,6 +245,45 @@ public:
 
     esp_err_t setWifiEnabled(bool enabled)
     {
+        return setWifiEnabledInternal(enabled, true);
+    }
+
+    esp_err_t setWifiRuntimeEnabled(bool enabled)
+    {
+        return setWifiEnabledInternal(enabled, false);
+    }
+
+    bool hasSavedWifiCredentials()
+    {
+        SemaphoreLock wifi_lock(_wifi_mutex);
+        if (!wifi_lock.isLocked()) {
+            return false;
+        }
+        wifi_config_t cfg = {};
+        if (esp_wifi_get_config(WIFI_IF_STA, &cfg) != ESP_OK) {
+            return false;
+        }
+        return cfg.sta.ssid[0] != '\0';
+    }
+
+    esp_err_t setLowPowerPoll(bool low_power)
+    {
+        const bool prev = _low_power.exchange(low_power);
+        if (prev && !low_power) {
+            if (TaskHandle_t task = _task.load()) {
+                xTaskNotifyGive(task);
+            }
+        }
+        return ESP_OK;
+    }
+
+    void setPwrKeyCallback(void (*cb)(void))
+    {
+        _pwr_key_cb.store(cb);
+    }
+
+    esp_err_t setWifiEnabledInternal(bool enabled, bool persist)
+    {
         SemaphoreLock api_lock(_api_mutex);
         if (!api_lock.isLocked()) {
             return ESP_ERR_INVALID_STATE;
@@ -253,9 +296,11 @@ public:
             return ESP_FAIL;
         }
 
-        esp_err_t result = persistWifiEnabled(enabled);
-        if (result != ESP_OK) {
-            return result;
+        if (persist) {
+            esp_err_t result = persistWifiEnabled(enabled);
+            if (result != ESP_OK) {
+                return result;
+            }
         }
 
         const bool was_enabled = _wifi_enabled.exchange(enabled);
@@ -278,7 +323,10 @@ public:
             return ESP_OK;
         }
 
-        result = applyWifiEnabledState(enabled);
+        esp_err_t result = applyWifiEnabledState(enabled);
+        if (TaskHandle_t task = _task.load()) {
+            xTaskNotifyGive(task);
+        }
         return result;
     }
 
@@ -491,6 +539,7 @@ private:
                     next.battery_valid = _snapshot.battery_valid;
                     next.battery_present = _snapshot.battery_present;
                     next.battery_percent = _snapshot.battery_percent;
+                    next.vbus_present = _snapshot.vbus_present;
                     next.charging = _snapshot.charging;
                     next.battery_power_state = _snapshot.battery_power_state;
                     next.charger_status = _snapshot.charger_status;
@@ -561,9 +610,12 @@ private:
                 portEXIT_CRITICAL(&_snapshot_lock);
             }
 
-            updateStatusBar(next);
+            if (!_low_power.load()) {
+                updateStatusBar(next);
+            }
             if (_running.load()) {
-                vTaskDelay(pdMS_TO_TICKS(_refresh_period_ms));
+                const uint32_t period_ms = _low_power.load() ? LOW_POWER_POLL_PERIOD_MS : _refresh_period_ms;
+                ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(period_ms));
             }
         }
 
@@ -615,6 +667,15 @@ private:
         );
     }
 
+    esp_err_t writeRegister(uint8_t reg, uint8_t value) const
+    {
+        if (_pmu_device == nullptr) {
+            return ESP_ERR_INVALID_STATE;
+        }
+        const uint8_t payload[2] = {reg, value};
+        return i2c_master_transmit(_pmu_device, payload, sizeof(payload), I2C_TIMEOUT_MS);
+    }
+
     esp_err_t tryInitializePmu()
     {
         if (_pmu_device != nullptr) {
@@ -652,6 +713,14 @@ private:
             return result == ESP_OK ? ESP_ERR_NOT_FOUND : result;
         }
 
+        // Enable AXP2101 PKEY_SHORT_IRQ (INTSTS2 bit 3) as secondary fallback
+        // for side PWR button detection alongside GPIO16 SYS_OUT.
+        uint8_t inten2 = 0;
+        if (readRegisters(AXP2101_INTEN2_REG, &inten2, 1) == ESP_OK) {
+            (void)writeRegister(AXP2101_INTEN2_REG, inten2 | AXP2101_PKEY_SHORT_IRQ_BIT);
+        }
+        (void)writeRegister(AXP2101_INTSTS2_REG, 0xFF);
+
         ESP_LOGI(TAG, "AXP2101 is online");
         return ESP_OK;
     }
@@ -668,8 +737,19 @@ private:
             return result;
         }
 
+        // Check and clear latched PKEY_SHORT_IRQ (INTSTS2 bit 3).
+        uint8_t intsts2 = 0;
+        if (readRegisters(AXP2101_INTSTS2_REG, &intsts2, 1) == ESP_OK &&
+                (intsts2 & AXP2101_PKEY_SHORT_IRQ_BIT) != 0) {
+            (void)writeRegister(AXP2101_INTSTS2_REG, AXP2101_PKEY_SHORT_IRQ_BIT);
+            if (auto cb = _pwr_key_cb.load()) {
+                cb();
+            }
+        }
+
         snapshot.battery_valid = true;
         snapshot.battery_present = (status[0] & (1U << 3)) != 0;
+        snapshot.vbus_present = (status[0] & (1U << 5)) != 0;
         snapshot.charger_status = status[1] & 0x07U;
 
         const uint8_t power_state = (status[1] >> 5) & 0x07U;
@@ -903,6 +983,8 @@ private:
     TickType_t _wifi_last_attempt = 0;
     TickType_t _wifi_retry_delay = 0;
     std::atomic<bool> _manual_wifi_configuration = false;
+    std::atomic<bool> _low_power = false;
+    std::atomic<void (*)(void)> _pwr_key_cb{nullptr};
     uint32_t _refresh_period_ms = 1000;
     esp_err_t _last_battery_error = ESP_OK;
     esp_err_t _last_pmu_init_error = ESP_OK;
@@ -941,6 +1023,26 @@ bool get_snapshot(Snapshot &snapshot)
 esp_err_t set_wifi_enabled(bool enabled)
 {
     return monitor().setWifiEnabled(enabled);
+}
+
+esp_err_t set_wifi_runtime_enabled(bool enabled)
+{
+    return monitor().setWifiRuntimeEnabled(enabled);
+}
+
+bool has_saved_wifi_credentials()
+{
+    return monitor().hasSavedWifiCredentials();
+}
+
+esp_err_t set_low_power_poll(bool low_power)
+{
+    return monitor().setLowPowerPoll(low_power);
+}
+
+void set_pwr_key_callback(void (*cb)(void))
+{
+    monitor().setPwrKeyCallback(cb);
 }
 
 esp_err_t scan_wifi(wifi_ap_record_t *records, uint16_t &count)

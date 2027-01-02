@@ -110,6 +110,9 @@ esp_err_t orca_backend_init(void);
 /** Start Orca's foreground worker task (10 KB internal stack). */
 esp_err_t orca_backend_open(void);
 
+/** Resume Orca's foreground worker and re-acquire its net_session lease. */
+esp_err_t orca_backend_resume(void);
+
 /** Cancel any recording/op and stop Orca's foreground worker task. */
 void orca_backend_close(void);
 

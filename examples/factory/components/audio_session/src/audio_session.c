@@ -37,6 +37,7 @@ static esp_codec_dev_handle_t play_dev_handle;
 static esp_codec_dev_handle_t record_dev_handle;
 
 static bool _is_audio_init = false;
+static bool _is_playback_open = false;
 static int _volume_intensity = CODEC_DEFAULT_VOLUME;
 static float _dac_gain_offset_db = 0.0f;
 static portMUX_TYPE _audio_session_mux = portMUX_INITIALIZER_UNLOCKED;
@@ -232,6 +233,7 @@ esp_err_t session_codec_set_fs(uint32_t rate, uint32_t bits_cfg, i2s_slot_mode_t
         return ESP_FAIL;
     }
 
+    _is_playback_open = true;
     ESP_LOGI(TAG, "Board Manager playback ready: %lu Hz/%lu-bit/%dch",
              (unsigned long)rate, (unsigned long)bits_cfg, (int)ch);
     return ESP_OK;
@@ -293,6 +295,7 @@ esp_err_t session_codec_set_voice_fs(uint32_t rate, uint32_t bits_cfg,
         return ESP_FAIL;
     }
 
+    _is_playback_open = true;
     ESP_LOGI(TAG,
              "Board Manager voice ready: %lu Hz/%lu-bit, slots=0x%x, mics=0x%x, gain=%.1fdB",
              (unsigned long)rate, (unsigned long)bits_cfg,
@@ -352,9 +355,9 @@ esp_err_t session_codec_set_adc_digital_gain(uint16_t channel_mask, float db)
 bool session_codec_pa_is_enabled(void)
 {
     /* The Board Manager owns the PA GPIO, so its latch is intentionally not
-     * read through a second GPIO driver registration. An opened output codec
-     * is the useful state exposed to existing applications. */
-    return play_dev_handle != NULL;
+     * read through a second GPIO driver registration. Track whether the output
+     * codec (and thus PA_CTRL) is currently open. */
+    return play_dev_handle != NULL && _is_playback_open;
 }
 
 esp_err_t session_codec_volume_set(int volume, int *volume_set)
@@ -365,14 +368,17 @@ esp_err_t session_codec_volume_set(int volume, int *volume_set)
     } else if (volume > 100) {
         volume = 100;
     }
-    ESP_RETURN_ON_FALSE(apply_dac_volume(volume) == ESP_CODEC_DEV_OK, ESP_FAIL, TAG, "Set Codec volume failed");
     _volume_intensity = volume;
+    if (_is_playback_open) {
+        ESP_RETURN_ON_FALSE(apply_dac_volume(volume) == ESP_CODEC_DEV_OK, ESP_FAIL, TAG, "Set Codec volume failed");
+    }
 
     if (volume_set) {
         *volume_set = volume;
     }
 
-    ESP_LOGI(TAG, "Setting volume: %d (offset=%.1fdB)", volume, (double)_dac_gain_offset_db);
+    ESP_LOGI(TAG, "Setting volume: %d (offset=%.1fdB, open=%d)",
+             volume, (double)_dac_gain_offset_db, (int)_is_playback_open);
 
     return ESP_OK;
 }
@@ -385,7 +391,7 @@ esp_err_t session_codec_set_dac_gain_offset_db(float offset_db)
         offset_db = 12.0f;
     }
     _dac_gain_offset_db = offset_db;
-    if (play_dev_handle) {
+    if (play_dev_handle && _is_playback_open) {
         if (apply_dac_volume(_volume_intensity) != ESP_CODEC_DEV_OK) {
             return ESP_FAIL;
         }
@@ -401,6 +407,9 @@ int session_codec_volume_get(void)
 esp_err_t session_codec_mute_set(bool enable)
 {
     ESP_RETURN_ON_FALSE(play_dev_handle, ESP_ERR_INVALID_STATE, TAG, "Player is not initialized");
+    if (!_is_playback_open) {
+        return ESP_OK;
+    }
     return esp_codec_dev_set_out_mute(play_dev_handle, enable);
 }
 
@@ -417,6 +426,7 @@ esp_err_t session_codec_dev_stop(void)
     if (play_dev_handle) {
         update_result(&ret, esp_codec_dev_close(play_dev_handle) == ESP_CODEC_DEV_OK ? ESP_OK : ESP_FAIL);
     }
+    _is_playback_open = false;
 
     if (play_dev_handle) {
         ESP_LOGI(TAG, "Board Manager audio stopped");
@@ -456,6 +466,10 @@ esp_err_t session_codec_init(void)
     if (ret != ESP_OK) {
         return ret;
     }
+
+    /* Close codec immediately after init so NS4150B PA (GPIO46) and I2S0 MCLK
+     * stay powered down at boot until an audio consumer opens the device. */
+    (void)session_codec_dev_stop();
 
     _is_audio_init = true;
     return ESP_OK;

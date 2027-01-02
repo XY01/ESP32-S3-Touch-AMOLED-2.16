@@ -29,12 +29,16 @@ private:
 
     lv_obj_t *page_root = nullptr;
     lv_obj_t *list = nullptr;
+    lv_obj_t *timeout_value = nullptr;
+    lv_obj_t *net_mode_value = nullptr;
+    lv_obj_t *bg_sync_value = nullptr;
     lv_obj_t *percent_value = nullptr;
     lv_obj_t *charge_value = nullptr;
     lv_obj_t *present_value = nullptr;
     lv_obj_t *wifi_value = nullptr;
     lv_obj_t *rssi_value = nullptr;
     lv_obj_t *tailscale_value = nullptr;
+    lv_obj_t *leases_value = nullptr;
     lv_timer_t *refresh_timer = nullptr;
 
     lv_style_t style_list = {};
